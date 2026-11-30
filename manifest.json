@@ -1,0 +1,67 @@
+{
+  "generated_at": "2026-11-30T13:10:44Z",
+  "label": "2026-11-30",
+  "sources": [
+    {
+      "file": "build/rules-dist-src/anti-AD.txt",
+      "role": "block-source",
+      "lines": 100018,
+      "parsed": 99951,
+      "blocked": 99903,
+      "allowed": 48,
+      "dropped": 59
+    },
+    {
+      "file": "build/rules-dist-src/AWAvenue.txt",
+      "role": "block-source",
+      "lines": 996,
+      "parsed": 981,
+      "blocked": 981,
+      "allowed": 0,
+      "dropped": 4
+    },
+    {
+      "file": "build/rules-dist-src/hagezi-multi.txt",
+      "role": "block-source",
+      "lines": 179634,
+      "parsed": 179620,
+      "blocked": 179620,
+      "allowed": 0,
+      "dropped": 0
+    },
+    {
+      "file": "rules/starter.txt",
+      "role": "block-source",
+      "lines": 89,
+      "parsed": 65,
+      "blocked": 65,
+      "allowed": 0,
+      "dropped": 0
+    },
+    {
+      "file": "rules/protected-allow.txt",
+      "role": "allow-list",
+      "lines": 36,
+      "parsed": 17,
+      "blocked": 0,
+      "allowed": 17,
+      "dropped": 0
+    }
+  ],
+  "summary": {
+    "blocked": 210795,
+    "allowed": 65,
+    "dedup_removed": 53885,
+    "protected_excluded": 15,
+    "pruned_redundant": 15874
+  },
+  "outputs": {
+    "adguard.txt": 210795,
+    "allow/adguard.txt": 65,
+    "allow/clash-classical.yaml": 65,
+    "clash-classical.yaml": 210795,
+    "clash-domain.yaml": 210795,
+    "domains.txt": 210795,
+    "hosts": 210795
+  }
+}
