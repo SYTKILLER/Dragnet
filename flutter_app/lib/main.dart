@@ -2,17 +2,15 @@ import 'dart:async';
 
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/material.dart';
-import 'package:liquid_glass_easy/liquid_glass_easy.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as lgw;
 
 import 'design/glass_reveal.dart';
 import 'design/glass_scope.dart';
+import 'pages/activity_page.dart';
 import 'pages/home_shell.dart';
 import 'pages/dashboard_page.dart';
-import 'pages/match_test_page.dart';
+import 'pages/quick_lookup_sheet.dart';
 import 'pages/rules_page.dart';
 import 'pages/settings_page.dart';
-import 'pages/stats_page.dart';
 import 'state/app_controller.dart';
 
 void main() {
@@ -35,42 +33,58 @@ void main() {
   });
 }
 
-Future<void> warmUpLiquidGlassShaders() async {
-  try {
-    await LiquidGlassShaders.ensureLoaded();
-  } catch (_) {}
-  try {
-    // ⛔ enablePerformanceMonitor: false：监视器在 debug/profile 盯光栅耗时
-    // 超预算就抛 FlutterError，本应用同屏常有转发负载，几乎必然误报。
-    await lgw.LiquidGlassWidgets.initialize(enablePerformanceMonitor: false);
-  } catch (_) {}
-}
-
 /// 主题种子色：深青（对齐鸿蒙端主色口径）。
 const _seedColor = Color(0xFF00696E);
 
-class DragnetApp extends StatelessWidget {
+class DragnetApp extends StatefulWidget {
   const DragnetApp({super.key});
+
+  @override
+  State<DragnetApp> createState() => _DragnetAppState();
+}
+
+class _DragnetAppState extends State<DragnetApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    AppController.instance.handleAppLifecycleState(state);
+  }
 
   @override
   Widget build(BuildContext context) {
     return GlassMaterialScope(
       child: NotificationListener<ScrollNotification>(
         onNotification: ScrollActivityMonitor.instance.handle,
-        child: DynamicColorBuilder(
-          builder: (lightDynamic, darkDynamic) {
-            final lightScheme = lightDynamic ??
-                ColorScheme.fromSeed(seedColor: _seedColor);
-            final darkScheme = darkDynamic ??
-                ColorScheme.fromSeed(
-                    seedColor: _seedColor, brightness: Brightness.dark);
-            return MaterialApp(
-              title: '罗网 Dragnet',
-              debugShowCheckedModeBanner: false,
-              themeMode: ThemeMode.system,
-              theme: _theme(lightScheme),
-              darkTheme: _theme(darkScheme),
-              home: const _Home(),
+        child: ValueListenableBuilder<ThemeMode>(
+          valueListenable: appThemeMode,
+          builder: (context, mode, _) {
+            return DynamicColorBuilder(
+              builder: (lightDynamic, darkDynamic) {
+                final lightScheme = lightDynamic ??
+                    ColorScheme.fromSeed(seedColor: _seedColor);
+                final darkScheme = darkDynamic ??
+                    ColorScheme.fromSeed(
+                        seedColor: _seedColor, brightness: Brightness.dark);
+                return MaterialApp(
+                  title: '罗网 Dragnet',
+                  debugShowCheckedModeBanner: false,
+                  themeMode: mode,
+                  theme: _theme(lightScheme),
+                  darkTheme: _theme(darkScheme),
+                  home: const _Home(),
+                );
+              },
             );
           },
         ),
@@ -95,26 +109,50 @@ class DragnetApp extends StatelessWidget {
   }
 }
 
-class _Home extends StatelessWidget {
+class _Home extends StatefulWidget {
   const _Home();
 
-  void _openMatchTest(BuildContext context) {
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => MatchTestPage(controller: AppController.instance),
-    ));
+  @override
+  State<_Home> createState() => _HomeState();
+}
+
+class _HomeState extends State<_Home> {
+  final ValueNotifier<int> _tabIndex = ValueNotifier<int>(0);
+
+  @override
+  void dispose() {
+    _tabIndex.dispose();
+    super.dispose();
+  }
+
+  void _openQuickLookup(BuildContext context) {
+    unawaited(showQuickLookupSheet(context, AppController.instance));
   }
 
   @override
   Widget build(BuildContext context) {
     final controller = AppController.instance;
     return HomeShell(
-      tabs: const ['首页', '统计', '规则', '设置'],
-      extraLabel: '自检',
-      extraIcon: Icons.fact_check_outlined,
-      extraOnTap: () => _openMatchTest(context),
+      tabs: const ['防护', '动态', '规则', '设置'],
+      tabIcons: const [
+        Icons.shield_outlined,
+        Icons.bolt_outlined,
+        Icons.rule_outlined,
+        Icons.settings_outlined,
+      ],
+      tabIndexNotifier: _tabIndex,
+      extraLabel: '速查',
+      extraIcon: Icons.manage_search,
+      extraOnTap: () => _openQuickLookup(context),
       pages: [
-        DashboardPage(controller: controller),
-        StatsPage(controller: controller),
+        DashboardPage(
+          controller: controller,
+          onOpenActivity: () => _tabIndex.value = 1,
+        ),
+        ActivityPage(
+          controller: controller,
+          onOpenDashboard: () => _tabIndex.value = 0,
+        ),
         RulesPage(controller: controller),
         SettingsPage(controller: controller),
       ],

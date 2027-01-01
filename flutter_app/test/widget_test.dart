@@ -33,10 +33,11 @@ void main() {
     expect(find.text('罗网 Dragnet'), findsWidgets);
     expect(find.text('拦截已停止'), findsOneWidget);
 
-    // 切到统计 Tab
-    await tester.tap(find.text('统计').last);
+    // 切到动态 Tab（默认实时流水，可切拦截洞察）
+    await tester.tap(find.text('动态').last);
     await tester.pumpAndSettle(const Duration(seconds: 3));
-    expect(find.text('内核未运行'), findsOneWidget);
+    expect(find.text('实时流水'), findsOneWidget);
+    expect(find.text('拦截洞察'), findsOneWidget);
 
     // 切到设置 Tab
     await tester.tap(find.text('设置').last);

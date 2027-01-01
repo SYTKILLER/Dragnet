@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as lgw;
 
 import '../design/edge_fade_scrim.dart';
@@ -12,6 +13,8 @@ import '../design/glass_tokens.dart';
 /// 检测到该槽非 null 就给 body 套 removeBottom，全站 SafeArea 失效。一律
 /// Stack 覆盖层 + 把底栏占用高度【加进】padding.bottom。
 class HomeShell extends StatefulWidget {
+  static const double wideBreakpoint = 840;
+
   const HomeShell({
     super.key,
     required this.tabs,
@@ -19,6 +22,8 @@ class HomeShell extends StatefulWidget {
     required this.extraOnTap,
     required this.extraLabel,
     required this.extraIcon,
+    this.tabIcons,
+    this.tabIndexNotifier,
     this.currentIndex = 0,
   });
 
@@ -27,6 +32,8 @@ class HomeShell extends StatefulWidget {
   final VoidCallback extraOnTap;
   final String extraLabel;
   final IconData extraIcon;
+  final List<IconData>? tabIcons;
+  final ValueNotifier<int>? tabIndexNotifier;
   final int currentIndex;
 
   @override
@@ -34,7 +41,77 @@ class HomeShell extends StatefulWidget {
 }
 
 class _HomeShellState extends State<HomeShell> {
-  late int _index = widget.currentIndex;
+  late int _index = widget.tabIndexNotifier?.value ?? widget.currentIndex;
+  late final PageController _pageController =
+      PageController(initialPage: _index);
+  int? _animatingTarget;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.tabIndexNotifier?.addListener(_onExternalTabChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.tabIndexNotifier?.removeListener(_onExternalTabChanged);
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  void _onExternalTabChanged() {
+    final next = widget.tabIndexNotifier?.value;
+    if (next == null || next == _index || !mounted) return;
+    _switchToIndex(next);
+  }
+
+  void _switchToIndex(int index, {bool animate = true}) {
+    if (index < 0 || index >= widget.pages.length) return;
+    final prev = _index;
+    setState(() {
+      _pressedIndex = null;
+      _index = index;
+    });
+    if (widget.tabIndexNotifier != null &&
+        widget.tabIndexNotifier!.value != index) {
+      widget.tabIndexNotifier!.value = index;
+    }
+    if (!_pageController.hasClients) return;
+    final currentPage = _pageController.page?.round() ?? prev;
+    if (currentPage == index) return;
+    if (animate && (index - currentPage).abs() == 1) {
+      _animatingTarget = index;
+      unawaited(_pageController
+          .animateToPage(
+            index,
+            duration: const Duration(milliseconds: 240),
+            curve: Curves.easeOutCubic,
+          )
+          .whenComplete(() {
+        if (_animatingTarget == index) _animatingTarget = null;
+      }));
+    } else {
+      _animatingTarget = null;
+      _pageController.jumpToPage(index);
+    }
+  }
+
+  void _handlePageChanged(int page) {
+    if (_animatingTarget != null) {
+      if (page == _animatingTarget) _animatingTarget = null;
+      return;
+    }
+    if (page == _index) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _pressedIndex = null;
+      _index = page;
+    });
+    if (widget.tabIndexNotifier != null &&
+        widget.tabIndexNotifier!.value != page) {
+      widget.tabIndexNotifier!.value = page;
+    }
+  }
 
   // ── 落地时机状态机（指南 §6.3）：按住只留给拖动，抬手才换页 ──────────
   bool _pointerDown = false;
@@ -90,7 +167,7 @@ class _HomeShellState extends State<HomeShell> {
       _setPressedIndex(null); // 拖走了：抢跑作废
       return;
     }
-    setState(() => _index = index);
+    _switchToIndex(index);
   }
 
   void _setPressedIndex(int? index) {
@@ -101,8 +178,15 @@ class _HomeShellState extends State<HomeShell> {
   @override
   void didUpdateWidget(covariant HomeShell oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.tabIndexNotifier != widget.tabIndexNotifier) {
+      oldWidget.tabIndexNotifier?.removeListener(_onExternalTabChanged);
+      widget.tabIndexNotifier?.addListener(_onExternalTabChanged);
+    }
     if (oldWidget.currentIndex != widget.currentIndex) {
       _pressedIndex = null; // 交还路由
+      if (widget.currentIndex != _index) {
+        _switchToIndex(widget.currentIndex, animate: false);
+      }
     }
   }
 
@@ -121,50 +205,127 @@ class _HomeShellState extends State<HomeShell> {
   @override
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
+    final isWide = mq.size.width >= HomeShell.wideBreakpoint;
+    // 使用 PageView + KeepAlive，既保留各页滚动位置与状态，又支持主界面左右横划切换 Tab。
+    final content = PageView(
+      controller: _pageController,
+      onPageChanged: _handlePageChanged,
+      children: [
+        for (var i = 0; i < widget.pages.length; i++)
+          _KeepAlivePage(
+            key: ValueKey<int>(i),
+            child: widget.pages[i],
+          ),
+      ],
+    );
+
+    final body = isWide
+        ? _buildWideLayout(context, mq, content)
+        : _buildCompactLayout(context, mq, content);
+
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+            widget.extraOnTap,
+        const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
+            widget.extraOnTap,
+      },
+      child: Focus(
+        autofocus: false,
+        child: Scaffold(body: body),
+      ),
+    );
+  }
+
+  /// 宽屏/桌面断点布局（≥840dp）：左侧精简导航栏 + 右侧内容区，为 Windows 桌面和平板横屏铺平道路。
+  Widget _buildWideLayout(
+      BuildContext context, MediaQueryData mq, Widget content) {
+    final cs = Theme.of(context).colorScheme;
+    final safeTop = mq.padding.top;
+    final safeBottom = mq.padding.bottom;
+    return Row(
+      children: [
+        Container(
+          width: 84,
+          padding: EdgeInsets.fromLTRB(10, safeTop + 14, 10, safeBottom + 16),
+          decoration: BoxDecoration(
+            color: GlassTokens.materialFill(cs),
+            border: Border(
+              right: BorderSide(
+                color: cs.outlineVariant.withValues(alpha: 0.35),
+                width: 0.8,
+              ),
+            ),
+          ),
+          child: Column(
+            children: [
+              for (var i = 0; i < widget.tabs.length; i++)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: _WideRailItem(
+                    label: widget.tabs[i],
+                    icon: _tabIcon(i),
+                    selected: _visualIndex == i,
+                    onTap: () => _handleTabSelected(i),
+                  ),
+                ),
+              const Spacer(),
+              _MaterialCircleButton(
+                size: 52,
+                icon: widget.extraIcon,
+                semanticLabel: widget.extraLabel,
+                onTap: widget.extraOnTap,
+              ),
+            ],
+          ),
+        ),
+        Expanded(child: content),
+      ],
+    );
+  }
+
+  Widget _buildCompactLayout(
+      BuildContext context, MediaQueryData mq, Widget content) {
     final safeBottom = mq.padding.bottom;
     const reserved = GlassTokens.floatingBarReservedExtent;
     final isLiquid = GlassMaterialScope.isLiquid(context);
 
-    final content = IndexedStack(index: _visualIndex, children: widget.pages);
-
-    return Scaffold(
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          // ⓪ 把底栏高度【加进】padding.bottom：页面让位逻辑自动生效
-          MediaQuery(
-            data: mq.copyWith(
-                padding: mq.padding.copyWith(bottom: safeBottom + reserved)),
-            child: content,
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // ⓪ 把底栏高度【加进】padding.bottom：页面让位逻辑自动生效
+        MediaQuery(
+          data: mq.copyWith(
+              padding: mq.padding.copyWith(bottom: safeBottom + reserved)),
+          child: content,
+        ),
+        // ① 底部渐进蒙层（不含底栏本体）
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: EdgeFadeScrim.bottom(
+            safeBottom: safeBottom,
+            reservedExtent: reserved,
           ),
-          // ① 底部渐进蒙层（不含底栏本体）
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: 0,
-            child: EdgeFadeScrim.bottom(
-              safeBottom: safeBottom,
-              reservedExtent: reserved,
-            ),
+        ),
+        // ④ 底栏本体（外边距由 Stack 负责，bar 内 padding 全 0）
+        Positioned(
+          left: GlassTokens.floatingTabBarSideMargin,
+          right: GlassTokens.floatingTabBarSideMargin,
+          bottom: safeBottom + GlassTokens.floatingTabBarBottomMargin,
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: _handlePointerDown,
+            onPointerMove: _handlePointerMove,
+            onPointerUp: _handlePointerRelease,
+            onPointerCancel: _handlePointerRelease,
+            child: isLiquid
+                ? _buildLiquidBar(context)
+                : _buildMaterialBar(context),
           ),
-          // ④ 底栏本体（外边距由 Stack 负责，bar 内 padding 全 0）
-          Positioned(
-            left: GlassTokens.floatingTabBarSideMargin,
-            right: GlassTokens.floatingTabBarSideMargin,
-            bottom: safeBottom + GlassTokens.floatingTabBarBottomMargin,
-            child: Listener(
-              behavior: HitTestBehavior.translucent,
-              onPointerDown: _handlePointerDown,
-              onPointerMove: _handlePointerMove,
-              onPointerUp: _handlePointerRelease,
-              onPointerCancel: _handlePointerRelease,
-              child: isLiquid
-                  ? _buildLiquidBar(context)
-                  : _buildMaterialBar(context),
-            ),
-          ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -212,12 +373,17 @@ class _HomeShellState extends State<HomeShell> {
     });
   }
 
-  IconData _tabIcon(int i) => switch (i) {
-        0 => Icons.security_outlined,
-        1 => Icons.query_stats_outlined,
-        2 => Icons.rule_outlined,
-        _ => Icons.settings_outlined,
-      };
+  IconData _tabIcon(int i) {
+    if (widget.tabIcons != null && i < widget.tabIcons!.length) {
+      return widget.tabIcons![i];
+    }
+    return switch (i) {
+      0 => Icons.shield_outlined,
+      1 => Icons.bolt_outlined,
+      2 => Icons.rule_outlined,
+      _ => Icons.settings_outlined,
+    };
+  }
 
   // ── 液态档：接 GlassTabBar.bottom（指南 §6.2）─────────────────────────
   Widget _buildLiquidBar(BuildContext context) {
@@ -258,39 +424,45 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  // ── Material 档：同一几何、M3 材质（指南 §6.5）─────────────────────────
+  // ── Material 档：同一几何（胶囊底栏 + 12px 间距 + 正圆独立钮）、M3 材质（指南 §6.5）──
   Widget _buildMaterialBar(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Material(
-      color: GlassTokens.materialFill(cs),
-      elevation: 0, // ⛔ 无投影："更浮"靠往上挑 surface container 色阶
-      shape: RoundedRectangleBorder(
-        borderRadius:
-            BorderRadius.circular(GlassTokens.floatingTabBarHeight / 2),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: SizedBox(
-        height: GlassTokens.floatingTabBarHeight,
-        child: Row(
-          children: [
-            for (var i = 0; i < widget.tabs.length; i++)
-              Expanded(
-                child: _MaterialTab(
-                  label: widget.tabs[i],
-                  icon: _tabIcon(i),
-                  selected: _visualIndex == i,
-                  onTap: () => _handleTabSelected(i),
-                ),
+    return SizedBox(
+      height: GlassTokens.floatingTabBarHeight,
+      child: Row(
+        children: [
+          Expanded(
+            child: Material(
+              color: GlassTokens.materialFill(cs),
+              elevation: 0, // ⛔ 无投影："更浮"靠往上挑 surface container 色阶
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(
+                    GlassTokens.floatingTabBarHeight / 2),
               ),
-            SizedBox(width: 12),
-            _MaterialCircleButton(
-              size: GlassTokens.floatingActionSize,
-              icon: widget.extraIcon,
-              semanticLabel: widget.extraLabel,
-              onTap: widget.extraOnTap,
+              clipBehavior: Clip.antiAlias,
+              child: Row(
+                children: [
+                  for (var i = 0; i < widget.tabs.length; i++)
+                    Expanded(
+                      child: _MaterialTab(
+                        label: widget.tabs[i],
+                        icon: _tabIcon(i),
+                        selected: _visualIndex == i,
+                        onTap: () => _handleTabSelected(i),
+                      ),
+                    ),
+                ],
+              ),
             ),
-          ],
-        ),
+          ),
+          const SizedBox(width: 12),
+          _MaterialCircleButton(
+            size: GlassTokens.floatingActionSize,
+            icon: widget.extraIcon,
+            semanticLabel: widget.extraLabel,
+            onTap: widget.extraOnTap,
+          ),
+        ],
       ),
     );
   }
@@ -346,6 +518,78 @@ class _MaterialTab extends StatelessWidget {
   }
 }
 
+class _WideRailItem extends StatelessWidget {
+  const _WideRailItem({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Material(
+      color: selected
+          ? cs.primary.withValues(alpha: 0.14)
+          : Colors.transparent,
+      borderRadius: BorderRadius.circular(14),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: SizedBox(
+          width: 64,
+          height: 58,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon,
+                  size: 24, color: selected ? cs.primary : cs.onSurfaceVariant),
+              const SizedBox(height: 3),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected ? cs.primary : cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _KeepAlivePage extends StatefulWidget {
+  const _KeepAlivePage({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<_KeepAlivePage> createState() => _KeepAlivePageState();
+}
+
+class _KeepAlivePageState extends State<_KeepAlivePage>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
+  }
+}
+
 class _MaterialCircleButton extends StatelessWidget {
   const _MaterialCircleButton({
     required this.size,
@@ -366,14 +610,15 @@ class _MaterialCircleButton extends StatelessWidget {
       button: true,
       label: semanticLabel,
       child: Material(
-        color: Colors.transparent,
+        color: GlassTokens.materialFill(cs),
+        elevation: 0,
         shape: const CircleBorder(),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onTap,
           customBorder: const CircleBorder(),
           child: SizedBox(
-            width: size - 8,
+            width: size,
             height: size,
             child: Icon(icon, size: 26, color: cs.onSurface),
           ),

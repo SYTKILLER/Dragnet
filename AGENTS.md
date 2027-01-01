@@ -37,3 +37,11 @@
    验证样本=rules/verify-samples.list，全部随分发包外部可见。
 2. 规则目录缺失/为空时，内核显式 WARN + 空载运行（fail-open），禁止静默回退到内嵌数据。
 3. 测试夹具（semantic.go 的 example.com、rulebench 探测域名）属测试数据，豁免第 1 条。
+
+## 五、Release 发布约定（2027-01-01 用户拍板）
+
+1. **每次正式 Release（`app-v*`）必须同时包含三类附件产物**，缺一不可：
+   - 鸿蒙安装包（`.hap`）
+   - 安卓安装包（`.apk`）
+   - 规则订阅产物（`rules`，覆盖 `.yaml` / `.txt` / `.json`，至少含 `clash-classical.yaml`、`clash-domain.yaml`、`adguard.txt`、`domains.txt`、`manifest.json`）
+2. **发布前硬门禁**：Go 三件套 + `-tags with_gvisor` + `dragnetctl -verify -lists build/rules` 全绿；Flutter `analyze` 0 告警 + 全量 `test` 通过；鸿蒙 `hvigorw assembleHap` 通过；`PROGRESS.md` 回写完毕并推送。

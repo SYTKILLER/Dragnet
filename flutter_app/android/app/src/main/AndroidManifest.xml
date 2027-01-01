@@ -1,8 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 分应用绕过（App Bypass）需要列举已安装应用以供用户选择豁免 -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- targetSdk 34+（M6-A 升 36）前台服务合规：VPN 服务以 specialUse 类型常驻 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Android 13+ / 鸿蒙兼容环境必须声明通知权限，常驻保活通知才会显示在通知栏 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
         android:label="罗网"
         android:name="${applicationName}"
@@ -46,6 +51,17 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="vpn_network_adblock" />
+        </service>
+        <!-- 下拉快捷开关磁贴：无需进 App 一键启停拦截，状态同步自 vpn-status.txt -->
+        <service
+            android:name="com.dragnet.app.DragnetTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_dragnet_tile"
+            android:label="罗网"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
         </service>
     </application>
     <!-- Required to query activities that can process text, see:

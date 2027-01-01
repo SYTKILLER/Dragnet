@@ -1,9 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show AppLifecycleState;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../design/glass_scope.dart';
+import '../services/activity_store.dart';
+import '../services/app_bypass.dart';
 import '../services/app_update.dart';
 import '../services/rule_source.dart';
 
@@ -18,6 +22,7 @@ class KernelStats {
     required this.udpBlocked,
     required this.udpRelayed,
     required this.cache,
+    this.pausedUntil = 0,
   });
 
   final int uptimeSec;
@@ -29,22 +34,67 @@ class KernelStats {
   final int udpRelayed;
   final int cache;
 
+  /// 临时暂停截止的 Unix 秒时间戳（0=未暂停或已自动恢复）。
+  final int pausedUntil;
+
+  bool isPausedAt(DateTime now) =>
+      pausedUntil > 0 && now.millisecondsSinceEpoch ~/ 1000 < pausedUntil;
+
+  bool get isPaused => isPausedAt(DateTime.now());
+
+  int pauseRemainingSecAt(DateTime now) {
+    final rem = pausedUntil - (now.millisecondsSinceEpoch ~/ 1000);
+    return rem > 0 ? rem : 0;
+  }
+
+  int get pauseRemainingSec => pauseRemainingSecAt(DateTime.now());
+
   static KernelStats? fromJsonString(String? raw) {
     if (raw == null || raw.isEmpty) return null;
     try {
       final m = jsonDecode(raw) as Map<String, dynamic>;
       return KernelStats(
-        uptimeSec: m['uptime_sec'] as int? ?? 0,
-        dnsBlocked: m['dns_blocked'] as int? ?? 0,
-        dnsForwarded: m['dns_forwarded'] as int? ?? 0,
-        tcpBlocked: m['tcp_blocked'] as int? ?? 0,
-        tcpRelayed: m['tcp_relayed'] as int? ?? 0,
-        udpBlocked: m['udp_blocked'] as int? ?? 0,
-        udpRelayed: m['udp_relayed'] as int? ?? 0,
-        cache: m['cache'] as int? ?? 0,
+        uptimeSec: (m['uptime_sec'] as num?)?.toInt() ?? 0,
+        dnsBlocked: (m['dns_blocked'] as num?)?.toInt() ?? 0,
+        dnsForwarded: (m['dns_forwarded'] as num?)?.toInt() ?? 0,
+        tcpBlocked: (m['tcp_blocked'] as num?)?.toInt() ?? 0,
+        tcpRelayed: (m['tcp_relayed'] as num?)?.toInt() ?? 0,
+        udpBlocked: (m['udp_blocked'] as num?)?.toInt() ?? 0,
+        udpRelayed: (m['udp_relayed'] as num?)?.toInt() ?? 0,
+        cache: (m['cache'] as num?)?.toInt() ?? 0,
+        pausedUntil: (m['paused_until'] as num?)?.toInt() ?? 0,
       );
     } catch (_) {
       return null;
+    }
+  }
+}
+
+/// 系统环境健康体检结果（Android 私人 DNS 冲突 / 电池优化白名单）。
+class SystemHealth {
+  const SystemHealth({
+    this.privateDnsActive = false,
+    this.privateDnsServer = '',
+    this.ignoringBatteryOpt = true,
+  });
+
+  final bool privateDnsActive;
+  final String privateDnsServer;
+  final bool ignoringBatteryOpt;
+
+  bool get hasWarning => privateDnsActive || !ignoringBatteryOpt;
+
+  static SystemHealth fromJsonString(String? raw) {
+    if (raw == null || raw.isEmpty) return const SystemHealth();
+    try {
+      final m = jsonDecode(raw) as Map<String, dynamic>;
+      return SystemHealth(
+        privateDnsActive: m['private_dns_active'] as bool? ?? false,
+        privateDnsServer: (m['private_dns_server'] as String?) ?? '',
+        ignoringBatteryOpt: m['ignoring_battery_opt'] as bool? ?? true,
+      );
+    } catch (_) {
+      return const SystemHealth();
     }
   }
 }
@@ -175,9 +225,37 @@ class AppController extends ChangeNotifier {
   int lastStartRc = 0;
   String? kernelLastError;
 
+  /// 系统环境健康体检（私人 DNS 冲突 / 电池优化状态）。
+  SystemHealth health = const SystemHealth();
+
+  bool get isPaused => running && (stats?.isPaused ?? false);
+  int get pauseRemainingSec => running ? (stats?.pauseRemainingSec ?? 0) : 0;
+
   Timer? _pollTimer;
   Timer? _ruleAutoTimer;
   bool _bgStarted = false;
+  bool _inForeground = true;
+
+  bool get inForeground => _inForeground;
+
+  /// 应用生命周期感知：退后台/息屏时暂停 2s 统计轮询省电，回前台立即补刷一次。
+  void handleAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _inForeground = true;
+        unawaited(refreshSystemHealth(quiet: true));
+        if (running) {
+          unawaited(refreshStats(quiet: true));
+          unawaited(syncLogsNow());
+        }
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _inForeground = false;
+      case AppLifecycleState.inactive:
+        break;
+    }
+  }
 
   Future<T?> _invoke<T>(String method, [Map<String, Object?>? args]) async {
     try {
@@ -315,6 +393,134 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// 原子临时暂停拦截（不断 TUN、不停现有连接）：duration <= 0 立即恢复。
+  /// 返回暂停截止 Unix 秒时间戳（0=已恢复，负数=不支持/失败）。
+  Future<int> setPause(Duration duration) async {
+    try {
+      final res = await _invoke<Object?>(
+          'setPause', {'durationSec': duration.inSeconds});
+      final until = (res as num?)?.toInt() ?? -1;
+      await refreshStats(quiet: false);
+      return until;
+    } on PlatformException {
+      return -1;
+    }
+  }
+
+  /// 立即恢复拦截（清除临时暂停）。
+  Future<int> resumeProtection() => setPause(Duration.zero);
+
+  /// 重连拦截（修改分应用绕过或出站 DNS 后一键生效）。
+  Future<bool> restartBlock() async {
+    if (running) {
+      await stopBlock();
+    }
+    final ok = await startBlock();
+    if (ok) {
+      AppBypassService.instance.markApplied();
+    }
+    return ok;
+  }
+
+  /// 对指定出站 DNS（UDP/DoH/DoT）进行延迟测速：返回毫秒数（>=1），负数表示失败。
+  Future<int> probeDns(String dns) async {
+    try {
+      final res = await _invoke<Object?>('probeDns', {'dns': dns.trim()});
+      return (res as num?)?.toInt() ?? -2;
+    } on PlatformException {
+      return -2;
+    } on MissingPluginException {
+      return -2;
+    }
+  }
+
+  /// 枚举设备上已安装的应用列表（排除自身），供分应用绕过页面展示。
+  Future<List<InstalledAppInfo>> fetchInstalledApps() async {
+    try {
+      final raw = await _invoke<String>('installedApps');
+      return parseInstalledAppsJson(raw);
+    } on PlatformException {
+      return const [];
+    } on MissingPluginException {
+      return const [];
+    }
+  }
+
+  /// 查询 Android 系统环境体检（私人 DNS / 电池优化）。
+  Future<void> refreshSystemHealth({bool quiet = false}) async {
+    try {
+      final raw = await _invoke<String>('systemHealth');
+      final next = SystemHealth.fromJsonString(raw);
+      final changed = next.privateDnsActive != health.privateDnsActive ||
+          next.privateDnsServer != health.privateDnsServer ||
+          next.ignoringBatteryOpt != health.ignoringBatteryOpt;
+      health = next;
+      if (!quiet || changed) notifyListeners();
+    } on PlatformException {
+      // 测试环境或非 Android 保持默认健康态
+    } on MissingPluginException {
+      // 无原生实现保持默认
+    }
+  }
+
+  /// 跳转系统设置（private_dns / battery / vpn / url）。
+  Future<bool> openSystemSettings(String target, {String? url}) async {
+    try {
+      return await _invoke<bool>('openSystemSettings', {
+            'target': target,
+            'url': ?url,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// 立即增量拉取一次内核日志进入共享 [ActivityStore]。
+  Future<void> syncLogsNow() => ActivityStore.instance.pullOnce(fetchLogs);
+
+  /// 快捷写入一条用户规则（拦截/放行）并热切换引擎。
+  /// 返回用户可读结果文案（供 SnackBar 反馈）。
+  Future<String> addQuickUserRule(String domain, {required bool allow}) async {
+    final normalized = extractDomainFromInput(domain);
+    if (!isValidDomain(normalized)) {
+      return '域名格式无效：$domain';
+    }
+    final svc = SubscriptionService.instance;
+    if (svc.rulesDir.isEmpty) {
+      return '规则目录未就绪';
+    }
+    final lines = await svc.readUserRuleLines();
+    final line = formatUserRuleLine(normalized, allow: allow);
+    if (lines.contains(line)) {
+      return '规则已存在：$normalized';
+    }
+    lines.add(line);
+    final rc = await applyUserRules(lines);
+    if (rc == 0) {
+      unawaited(refreshRuleInfo());
+      return '已${allow ? '放行' : '拦截'} $normalized（即时生效）';
+    }
+    return '已写入规则，但热重载失败（rc=$rc）';
+  }
+
+  /// 撤销刚添加的一条用户规则并热切换。
+  Future<bool> removeQuickUserRule(String domain, {required bool allow}) async {
+    final normalized = extractDomainFromInput(domain);
+    final svc = SubscriptionService.instance;
+    if (svc.rulesDir.isEmpty) return false;
+    final lines = await svc.readUserRuleLines();
+    final line = formatUserRuleLine(normalized, allow: allow);
+    final idx = lines.lastIndexOf(line);
+    if (idx < 0) return false;
+    lines.removeAt(idx);
+    final rc = await applyUserRules(lines);
+    unawaited(refreshRuleInfo());
+    return rc == 0;
+  }
+
   /// 内核未运行时的失败原因透出：lastStartRc≠0 → 取 lastError 具体文本。
   Future<void> refreshStartFailure() async {
     try {
@@ -368,10 +574,19 @@ class AppController extends ChangeNotifier {
     if (_bgStarted) return;
     _bgStarted = true;
     await refreshRuleInfo();
+    unawaited(refreshSystemHealth(quiet: true));
     final svc = SubscriptionService.instance;
     if (rulesDir.isEmpty) return;
     try {
       await svc.ensureLoaded(rulesDir);
+      unawaited(AppBypassService.instance.ensureLoaded(rulesDir));
+      // 恢复持久化的外观偏好（主题模式 / 玻璃质感）
+      appThemeMode.value = themeModeFromKey(svc.appConfig.themeMode);
+      final savedGlass = glassModeFromKey(svc.appConfig.glassMode);
+      glassMaterialMode.value = savedGlass;
+      if (savedGlass == GlassMaterialMode.liquid) {
+        unawaited(warmUpLiquidGlassShaders());
+      }
     } catch (e) {
       debugPrint('订阅服务初始化失败: $e');
       return;
@@ -433,11 +648,14 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// 2s 周期轮询：运行中刷新统计；stats 变 null（进程被杀）即判停。
+  /// 2s 周期轮询：运行中且在前台时刷新统计并增量同步日志；stats 变 null 即判停。
   void startPolling() {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (running) refreshStats(quiet: true);
+      if (running && _inForeground) {
+        unawaited(refreshStats(quiet: true));
+        unawaited(syncLogsNow());
+      }
     });
   }
 
@@ -457,6 +675,18 @@ String formatUptime(int sec) {
   if (h > 0) return '$h 小时 $m 分';
   if (m > 0) return '$m 分 $s 秒';
   return '$s 秒';
+}
+
+/// 暂停倒计时格式化（如 14:32 或 01:05:10）。
+String formatCountdown(int sec) {
+  final safe = sec < 0 ? 0 : sec;
+  final h = safe ~/ 3600;
+  final m = (safe % 3600) ~/ 60;
+  final s = safe % 60;
+  final mm = m.toString().padLeft(2, '0');
+  final ss = s.toString().padLeft(2, '0');
+  if (h > 0) return '${h.toString().padLeft(2, '0')}:$mm:$ss';
+  return '$mm:$ss';
 }
 
 String formatBytes(int bytes) {

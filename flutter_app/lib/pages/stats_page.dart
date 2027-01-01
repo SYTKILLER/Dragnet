@@ -35,6 +35,10 @@ class StatsPage extends StatelessWidget {
             );
           }
           final cs = Theme.of(context).colorScheme;
+          final dnsTotal = s.dnsBlocked + s.dnsForwarded;
+          final dnsRate = dnsTotal == 0
+              ? '0.0%'
+              : '${(s.dnsBlocked * 100 / dnsTotal).toStringAsFixed(1)}%';
           return ListView(
             padding: EdgeInsets.fromLTRB(
                 16, statusBar + GlassTokens.headerRowHeight + 12, 16, 16),
@@ -58,7 +62,8 @@ class StatsPage extends StatelessWidget {
                 physics: const NeverScrollableScrollPhysics(),
                 mainAxisSpacing: 12,
                 crossAxisSpacing: 12,
-                childAspectRatio: 2.6,
+                // 对齐仪表盘 2.1 比例（2.6 在 353dp 窄屏定高 59.4px 溢出 14px）
+                childAspectRatio: 2.1,
                 children: [
                   StatTile(
                       label: 'DNS 阻断',
@@ -68,14 +73,18 @@ class StatsPage extends StatelessWidget {
                       label: 'DNS 放行',
                       value: '${s.dnsForwarded}',
                       valueColor: cs.primary),
-                  StatTile(label: 'TCP 阻断', value: '${s.tcpBlocked}'),
-                  StatTile(label: 'TCP 转发', value: '${s.tcpRelayed}'),
-                  StatTile(label: 'UDP 阻断', value: '${s.udpBlocked}'),
-                  StatTile(label: 'UDP 转发', value: '${s.udpRelayed}'),
+                  StatTile(
+                      label: 'DNS 阻断率',
+                      value: dnsRate,
+                      valueColor: s.dnsBlocked > 0 ? cs.error : null),
                   StatTile(
                       label: '真实 IP 缓存条目',
                       value: '${s.cache}',
                       valueColor: cs.primary),
+                  StatTile(label: 'TCP 阻断', value: '${s.tcpBlocked}'),
+                  StatTile(label: 'TCP 转发', value: '${s.tcpRelayed}'),
+                  StatTile(label: 'UDP 阻断', value: '${s.udpBlocked}'),
+                  StatTile(label: 'UDP 转发', value: '${s.udpRelayed}'),
                 ],
               ),
               const SizedBox(height: 24),

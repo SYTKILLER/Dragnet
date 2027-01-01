@@ -108,7 +108,7 @@ Future<AppUpdateResult> checkAppUpdate({
   try {
     final resp = await c
         .get(Uri.parse(_releasesUrl), headers: {
-          'User-Agent': 'Dragnet-App/1.1',
+          'User-Agent': 'Dragnet-App/$appVersion',
           'Accept': 'application/vnd.github+json',
           'X-GitHub-Api-Version': '2022-11-28',
         })

@@ -9,20 +9,27 @@ import 'glass_tokens.dart';
 class EdgeFadeScrim extends StatelessWidget {
   const EdgeFadeScrim._({
     required this.height,
-    required this.gradient,
+    required this.begin,
+    required this.end,
+    required this.stops,
+    required this.alphas,
   });
 
   final double height;
-  final LinearGradient gradient;
+  final AlignmentGeometry begin;
+  final AlignmentGeometry end;
+  final List<double> stops;
+  final List<double> alphas;
 
   /// 页面顶部 header 蒙层：平台段（状态栏）恒 [peakAlpha]，header 行本身
-  /// 是淡出的一部分，尾巴再滑 [tailExtent]。
+  /// 是淡出的一部分，尾巴再滑 [GlassTokens.headerFadeExtent]。
   factory EdgeFadeScrim.headerOverlay({
     required double statusBar,
     required double headerRowHeight,
     double peakAlpha = 0.72,
   }) {
-    final fadeExtent = headerRowHeight + GlassTokens.headerFadeExtent;
+    final fadeExtent =
+        statusBar + headerRowHeight + GlassTokens.headerFadeExtent;
     final (stops, alphas) = _buildCurve(
       height: fadeExtent,
       solidExtent: statusBar,
@@ -30,14 +37,10 @@ class EdgeFadeScrim extends StatelessWidget {
     );
     return EdgeFadeScrim._(
       height: fadeExtent,
-      gradient: LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        stops: stops,
-        colors: [
-          for (final a in alphas) Color.fromARGB((a * 255).round(), 0, 0, 0)
-        ],
-      ),
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      stops: stops,
+      alphas: alphas,
     );
   }
 
@@ -55,18 +58,13 @@ class EdgeFadeScrim extends StatelessWidget {
       height: fadeExtent,
       solidExtent: solidExtent,
       peakAlpha: peakAlpha,
-      reverse: true,
     );
     return EdgeFadeScrim._(
       height: fadeExtent,
-      gradient: LinearGradient(
-        begin: Alignment.bottomCenter,
-        end: Alignment.topCenter,
-        stops: stops,
-        colors: [
-          for (final a in alphas) Color.fromARGB((a * 255).round(), 0, 0, 0)
-        ],
-      ),
+      begin: Alignment.bottomCenter,
+      end: Alignment.topCenter,
+      stops: stops,
+      alphas: alphas,
     );
   }
 
@@ -76,7 +74,6 @@ class EdgeFadeScrim extends StatelessWidget {
     required double height,
     required double solidExtent,
     double peakAlpha = 0.72,
-    bool reverse = false,
   }) {
     final plateau = (solidExtent / height).clamp(0.0, 0.95);
     const n = 16;
@@ -102,9 +99,9 @@ class EdgeFadeScrim extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    // 蒙层基色 = surface；alpha 由渐变自带
+    // 蒙层基色 = surface；直接消费归一化 alpha（0..1），避免旧 Color.a / 255 归零。
     final colors = [
-      for (final c in gradient.colors) cs.surface.withValues(alpha: c.a / 255)
+      for (final a in alphas) cs.surface.withValues(alpha: a)
     ];
     return SizedBox(
       height: height,
@@ -112,9 +109,9 @@ class EdgeFadeScrim extends StatelessWidget {
       child: DecoratedBox(
         decoration: BoxDecoration(
           gradient: LinearGradient(
-            begin: gradient.begin,
-            end: gradient.end,
-            stops: gradient.stops,
+            begin: begin,
+            end: end,
+            stops: stops,
             colors: colors,
           ),
         ),

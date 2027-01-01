@@ -69,19 +69,17 @@ void main() {
     final listFinder = find.byType(ListView).first;
     final listView = tester.widget<ListView>(listFinder);
     final pad = listView.padding as EdgeInsets;
-    final headerTop = tester.getTopLeft(find.text('转发日志')).dy;
-    final logsBottom = tester.getBottomRight(find.text('转发日志')).dy;
+    final emptyTop = tester.getTopLeft(find.text('引擎空载')).dy;
+    final emptyBottom = tester.getBottomRight(find.text('引擎空载')).dy;
     // 内置规则卡头部与上一卡（订阅源卡标题）间距
     final builtinTop = tester.getTopLeft(find.text('内置规则（5）')).dy;
     final srcTop = tester.getTopLeft(find.text('订阅源')).dy;
-    // 间距 = 下卡 top - 上卡 bottom（含卡内结构差异，用 title 间距近似：
-    // 这里精确断言的是 ListView 的 16 间距语义存在：padding 水平 16 + 页面节奏）
     expect(pad.left, 16);
     expect(pad.right, 16);
-    // 头部行到内置规则卡的纵向次序正确（日志入口 → … → 订阅源 → 内置规则）
-    expect(headerTop, lessThan(srcTop));
+    // 纵向次序正确（规则规模/空态 → 订阅源 → 内置规则）
+    expect(emptyTop, lessThan(srcTop));
     expect(srcTop, lessThan(builtinTop));
-    expect(logsBottom, lessThan(builtinTop));
+    expect(emptyBottom, lessThan(builtinTop));
 
   });
 

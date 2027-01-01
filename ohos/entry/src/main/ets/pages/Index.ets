@@ -82,7 +82,9 @@ struct Index {
           this.tabBarIcon($r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill')),
           $r('app.string.tab_settings') as ResourceStr))
       }
-      .scrollable(false)
+      .scrollable(true)
+      // BottomTabBarStyle 下 HdsTabs 默认 animationDuration=0，显式设为 300ms 启用滑动/点击切页动效
+      .animationDuration(300)
       .barOverlap(true)
       .barFloatingStyle({
         systemMaterialEffect: {
@@ -92,9 +94,13 @@ struct Index {
         // 默认近白蒙层会在浅色下出"底部白带"（踩坑卡），透明化；高度不可为 0。
         gradientMask: { maskColor: '#00000000', maskHeight: 72 }
       })
-      .onSelected((index: number) => {
-        this.currentIndex = index;
-        hilog.info(DOMAIN, 'Dragnet', '[UI] tab selected: %{public}d', index);
+      // 仅在 onChange（切页动画结束后）回写 currentIndex；
+      // ⛔ 禁止在 onSelected（动画开始时）改写 index 绑定的 @State，否则会触发“直接修改 index 跳页无动效”强行打断滑动动画
+      .onChange((index: number) => {
+        if (this.currentIndex !== index) {
+          this.currentIndex = index;
+          hilog.info(DOMAIN, 'Dragnet', '[UI] tab changed: %{public}d', index);
+        }
       })
       .width('100%')
       .height('100%')

@@ -46,7 +46,10 @@ type Config struct {
 	Holder     *rules.Holder
 	Cache      *ipcache.Cache
 	DNSUp      netip.AddrPort
-	DNSTimeout time.Duration
+	// DNSUpstream 可选完整出站 DNS 地址（支持 UDP ip:port / https:// DoH / tls:// DoT）；
+	// 非空时优先于 DNSUp 使用，空串保持沿用 DNSUp（向后兼容 Windows/鸿蒙旧调用方）。
+	DNSUpstream string
+	DNSTimeout  time.Duration
 
 	// Bind 出站套接字控制（防回环），可为 nil（测试环境）。
 	Bind control.Func
@@ -89,12 +92,16 @@ type Stats struct {
 	TCPBlocked, TCPRelayed   uint64
 	UDPBlocked, UDPRelayed   uint64
 	CacheLen                 int
+	// PausedUntil 为临时暂停截止的 Unix 秒时间戳（0 表示未暂停或已自动到期）。
+	PausedUntil int64
 }
 
 // Handler 实现 tun.Handler。
 type Handler struct {
-	cfg   Config
-	stats statsCounters
+	cfg         Config
+	dns         *dnsClient
+	stats       statsCounters
+	pausedUntil atomic.Int64 // Unix 秒时间戳；0=正常拦截，>now=临时透传
 }
 
 type statsCounters struct {
@@ -105,11 +112,64 @@ type statsCounters struct {
 
 // New 构建处理链。
 func New(cfg Config) *Handler {
-	return &Handler{cfg: cfg}
+	var spec DNSUpstreamSpec
+	if strings.TrimSpace(cfg.DNSUpstream) != "" {
+		if parsed, err := ParseDNSUpstream(cfg.DNSUpstream); err == nil {
+			spec = parsed
+		}
+	}
+	if spec.Raw == "" && cfg.DNSUp.IsValid() {
+		spec = DNSUpstreamSpec{
+			Raw:      cfg.DNSUp.String(),
+			Proto:    DNSProtoUDP,
+			Host:     cfg.DNSUp.Addr().String(),
+			Port:     cfg.DNSUp.Port(),
+			AddrPort: cfg.DNSUp,
+		}
+	}
+	var dc *dnsClient
+	if spec.Raw != "" {
+		dc = newDNSClient(spec, cfg.DNSTimeout, cfg.Bind, nil)
+	}
+	return &Handler{cfg: cfg, dns: dc}
+}
+
+// PauseFor 设置临时暂停时长（不断 TUN、不停现有连接，所有判定按 NoMatch 透传）。
+// d <= 0 立即恢复拦截并返回 0；d > 0 返回暂停截止的 Unix 秒时间戳。
+func (h *Handler) PauseFor(d time.Duration) int64 {
+	if d <= 0 {
+		h.pausedUntil.Store(0)
+		return 0
+	}
+	until := time.Now().Add(d).Unix()
+	h.pausedUntil.Store(until)
+	return until
+}
+
+// PauseUntil 返回当前有效的暂停截止 Unix 秒时间戳（未暂停或已自动到期时清零并返回 0）。
+func (h *Handler) PauseUntil() int64 {
+	u := h.pausedUntil.Load()
+	if u <= 0 {
+		return 0
+	}
+	if time.Now().Unix() >= u {
+		h.pausedUntil.CompareAndSwap(u, 0)
+		return 0
+	}
+	return u
+}
+
+// IsPaused 报告当前是否处于临时暂停窗口内（无锁读取，过期自动恢复）。
+func (h *Handler) IsPaused() bool {
+	return h.PauseUntil() > 0
 }
 
 // Snapshot 返回统计快照。
 func (h *Handler) Snapshot() Stats {
+	cacheLen := 0
+	if h.cfg.Cache != nil {
+		cacheLen = h.cfg.Cache.Len()
+	}
 	return Stats{
 		DNSBlocked:   h.stats.dnsBlocked.Load(),
 		DNSForwarded: h.stats.dnsForwarded.Load(),
@@ -117,7 +177,8 @@ func (h *Handler) Snapshot() Stats {
 		TCPRelayed:   h.stats.tcpRelayed.Load(),
 		UDPBlocked:   h.stats.udpBlocked.Load(),
 		UDPRelayed:   h.stats.udpRelayed.Load(),
-		CacheLen:     h.cfg.Cache.Len(),
+		CacheLen:     cacheLen,
+		PausedUntil:  h.PauseUntil(),
 	}
 }
 
@@ -273,33 +334,14 @@ func (h *Handler) handleDNS(payload []byte, source, destination M.Socksaddr, wri
 	write(respPayload)
 }
 
-// exchange 向上游转发原始查询报文并等待应答（出站走 Config.Bind 绑定）。
+// exchange 向上游转发原始查询报文并等待应答（支持 UDP / DoH / DoT，出站走 Config.Bind 防回环）。
 func (h *Handler) exchange(queryID uint16, payload []byte) ([]byte, error) {
+	if h.dns == nil {
+		return nil, fmt.Errorf("未配置有效 DNS 上游")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), h.cfg.DNSTimeout+time.Second)
 	defer cancel()
-	lc := net.ListenConfig{Control: h.cfg.Bind}
-	pc, err := lc.ListenPacket(ctx, "udp4", "0.0.0.0:0")
-	if err != nil {
-		return nil, err
-	}
-	defer pc.Close()
-	_ = pc.SetDeadline(time.Now().Add(h.cfg.DNSTimeout))
-
-	remote := &net.UDPAddr{IP: h.cfg.DNSUp.Addr().AsSlice(), Port: int(h.cfg.DNSUp.Port())}
-	if _, err := pc.WriteTo(payload, remote); err != nil {
-		return nil, err
-	}
-	rbuf := make([]byte, 4096)
-	for range 3 { // 最多容忍 2 个错包/晚到的应答
-		n, _, err := pc.ReadFrom(rbuf)
-		if err != nil {
-			return nil, err
-		}
-		if n >= 12 && binaryID(rbuf[:n]) == queryID {
-			return rbuf[:n], nil
-		}
-	}
-	return nil, fmt.Errorf("上游应答不匹配")
+	return h.dns.Exchange(ctx, queryID, payload)
 }
 
 func binaryID(b []byte) uint16 { return uint16(b[0])<<8 | uint16(b[1]) }
@@ -472,6 +514,9 @@ func (h *Handler) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, 
 // ---- 内部助手 ----
 
 func (h *Handler) match(domain string, destination netip.AddrPort, process string) verdict.Result {
+	if h.IsPaused() {
+		return verdict.Result{Action: verdict.ActionNoMatch, Basis: verdict.BasisDNS}
+	}
 	return h.cfg.Holder.Match(&engine.Request{
 		Domain:      domain,
 		DomainBasis: verdict.BasisDNS,

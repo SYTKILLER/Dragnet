@@ -11,7 +11,8 @@
 // 进程被系统杀死未走 onDestroy 时，UI 侧按 ts 过期判"未运行"。
 
 import { VpnExtensionAbility, vpnExtension } from '@kit.NetworkKit';
-import { Want } from '@kit.AbilityKit';
+import { Want, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { connection } from '@kit.NetworkKit';
@@ -28,11 +29,16 @@ const TUN_DNS = '10.111.222.3';
 const DNS_UP_DEFAULT = '223.5.5.5:53'; // 出站上游 DNS 缺省（protect 绕过 TUN；可在设置页改）
 const MTU = 1500;
 const STATS_DUMP_INTERVAL_MS = 2000;
+const NOTIFY_ID = 20261;
+const NOTIFY_MIN_INTERVAL_MS = 4000;
 
 export default class VpnExtAbility extends VpnExtensionAbility {
   private conn: vpnExtension.VpnConnection | null = null;
   private setupStarted = false;
   private statsTimer: number = -1;
+  private notifWantAgent: WantAgent | null = null;
+  private lastNotifKey: string = '';
+  private lastNotifPushMs: number = 0;
 
   onCreate(want: Want): void {
     this.setup();
@@ -97,6 +103,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         console.info(`[VPN] startVpn = ${rc}`);
         if (rc === 0) {
           this.startStatsWriter();
+          this.initAndPublishNotification();
         } else {
           // 内核启动失败：取底层错误文本（lastError，见 main.go）写 console
           // 与 error 终态（UI 显示明确原因而非笼统"未运行"）
@@ -130,12 +137,102 @@ export default class VpnExtAbility extends VpnExtensionAbility {
         const raw: string = stats();
         const st: RunStats | null = raw === '' ? null : JSON.parse(raw) as RunStats;
         this.writeStateFile('running', st, 0);
+        this.refreshStatusNotification(st, false);
       } catch (e) {
         console.info('[VPN] stats dump failed');
       }
     }, STATS_DUMP_INTERVAL_MS);
     // 立即写一次，UI 无需等第一个周期
     this.writeStateFile('running', null, 0);
+  }
+
+  /** 构建点击回到主界面的 WantAgent，并立即发出首条常驻状态通知。 */
+  private initAndPublishNotification(): void {
+    const info: wantAgent.WantAgentInfo = {
+      wants: [
+        {
+          bundleName: 'com.march.dragnet',
+          abilityName: 'EntryAbility'
+        }
+      ],
+      actionType: wantAgent.OperationType.START_ABILITY,
+      requestCode: NOTIFY_ID,
+      actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+    };
+    wantAgent.getWantAgent(info).then((agent: WantAgent): void => {
+      this.notifWantAgent = agent;
+      this.refreshStatusNotification(null, true);
+    }).catch((err: BusinessError): void => {
+      hilog.warn(DOMAIN, TAG, '[VPN] getWantAgent failed: %{public}s', err.message ?? '');
+      this.refreshStatusNotification(null, true);
+    });
+  }
+
+  /**
+   * 刷新通知栏常驻防护卡片：展示累计拦截广告流量次数与明细；
+   * 通过内容去重 + 4s 最小刷新间隔规避系统 1600009 频控，并置 isAlertOnce/tapDismissed=false。
+   */
+  private refreshStatusNotification(st: RunStats | null, force: boolean): void {
+    const dnsBlocked: number = st !== null ? st.dns_blocked : 0;
+    const dnsForwarded: number = st !== null ? st.dns_forwarded : 0;
+    const tcpBlocked: number = st !== null ? st.tcp_blocked : 0;
+    const udpBlocked: number = st !== null ? st.udp_blocked : 0;
+    const connBlocked: number = tcpBlocked + udpBlocked;
+    const totalBlocked: number = dnsBlocked + connBlocked;
+
+    const key = `${dnsBlocked}|${dnsForwarded}|${connBlocked}`;
+    const nowMs = Date.now();
+    if (!force) {
+      if (key === this.lastNotifKey) {
+        return;
+      }
+      if (nowMs - this.lastNotifPushMs < NOTIFY_MIN_INTERVAL_MS) {
+        return;
+      }
+    }
+    this.lastNotifKey = key;
+    this.lastNotifPushMs = nowMs;
+
+    const dnsTotal = dnsBlocked + dnsForwarded;
+    const rate = dnsTotal > 0 ? ((dnsBlocked * 100) / dnsTotal).toFixed(1) : '0.0';
+    const title = totalBlocked > 0
+      ? `罗网 · 已拦截 ${totalBlocked} 次广告流量`
+      : '罗网 · 防护运行中';
+    const text = totalBlocked > 0
+      ? `DNS 拦截 ${dnsBlocked} · 连接拦截 ${connBlocked}（阻断率 ${rate}%）`
+      : '已拦截 0 次 · 域名与连接级广告过滤已就绪';
+
+    const req: notificationManager.NotificationRequest = {
+      id: NOTIFY_ID,
+      notificationSlotType: notificationManager.SlotType.CONTENT_INFORMATION,
+      isOngoing: true,
+      isUnremovable: true,
+      tapDismissed: false,
+      isAlertOnce: true,
+      content: {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+        normal: {
+          title: title,
+          text: text,
+          additionalText: '点击管理防护'
+        }
+      }
+    };
+    if (this.notifWantAgent !== null) {
+      req.wantAgent = this.notifWantAgent;
+    }
+    notificationManager.publish(req).catch((err: BusinessError): void => {
+      hilog.warn(DOMAIN, TAG, '[VPN] publish notification failed: code=%{public}d %{public}s',
+        err.code ?? 0, err.message ?? '');
+    });
+  }
+
+  private cancelStatusNotification(): void {
+    this.lastNotifKey = '';
+    this.lastNotifPushMs = 0;
+    notificationManager.cancel(NOTIFY_ID).catch((err: BusinessError): void => {
+      hilog.warn(DOMAIN, TAG, '[VPN] cancel notification failed: %{public}s', err.message ?? '');
+    });
   }
 
   // writeStateFile 统一状态落盘（running 周期/立即写、stopped/error 终态）。
@@ -171,6 +268,7 @@ export default class VpnExtAbility extends VpnExtensionAbility {
   onDestroy(): void {
     console.info('[VPN] VpnExtAbility onDestroy');
     this.stopStatsWriter();
+    this.cancelStatusNotification();
     const rc: number = stopVpn();
     console.info(`[VPN] stopVpn = ${rc}`);
     this.conn?.destroy().then((): void => {

@@ -15,7 +15,7 @@ const String protectedAllowFileName = 'protected-allow.txt';
 
 enum BuiltInKind { block, allow }
 
-/// 种子文件里的一条规则（含停用形态）。
+/// 种子文件里的一条规则（含停用形态与分组标签）。
 class BuiltInRuleEntry {
   const BuiltInRuleEntry({
     required this.file,
@@ -24,6 +24,7 @@ class BuiltInRuleEntry {
     required this.kind,
     required this.enabled,
     required this.raw,
+    this.group = '默认分组',
   });
 
   /// 种子文件名（starter.txt / protected-allow.txt）。
@@ -37,6 +38,9 @@ class BuiltInRuleEntry {
 
   /// 原始行文本（未去空白）。
   final String raw;
+
+  /// 从种子注释行 `! ---- <组名> ----` 自动提取的语义分组（如“Google 广告与跟踪”）。
+  final String group;
 }
 
 // ── 纯函数（单测覆盖）──────────────────────────────────────────────────────
@@ -80,13 +84,33 @@ BuiltInRuleEntry? parseBuiltInRuleLine(String file, int index, String line) {
   return null;
 }
 
-/// 解析种子文件全文（保留行序；lineIndex 指向原文件行数组）。
+/// 解析种子文件全文（保留行序与分组；lineIndex 指向原文件行数组）。
 List<BuiltInRuleEntry> parseBuiltInRules(String file, String text) {
   final lines = text.split('\n');
   final out = <BuiltInRuleEntry>[];
+  var currentGroup =
+      file == protectedAllowFileName ? '防误杀保护清单' : '基础拦截种子';
+  final groupPattern = RegExp(r'^!\s*-{2,}\s*(.+?)\s*-{2,}\s*$');
   for (var i = 0; i < lines.length; i++) {
+    final trimmed = lines[i].trim();
+    final gm = groupPattern.firstMatch(trimmed);
+    if (gm != null) {
+      final name = gm.group(1)?.trim() ?? '';
+      if (name.isNotEmpty) currentGroup = name;
+      continue;
+    }
     final e = parseBuiltInRuleLine(file, i, lines[i]);
-    if (e != null) out.add(e);
+    if (e != null) {
+      out.add(BuiltInRuleEntry(
+        file: e.file,
+        lineIndex: e.lineIndex,
+        domain: e.domain,
+        kind: e.kind,
+        enabled: e.enabled,
+        raw: e.raw,
+        group: currentGroup,
+      ));
+    }
   }
   return out;
 }

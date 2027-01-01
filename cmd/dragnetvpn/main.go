@@ -15,9 +15,10 @@
 //
 // Kotlin 侧对应 com.dragnet.app.DragnetNative（符号名按 JNI 约定固定）。
 //
-// JNI 导出（9 个）：nativeSetService / nativeStartVpn / nativeStopVpn /
+// JNI 导出（11 个）：nativeSetService / nativeStartVpn / nativeStopVpn /
 // nativeLoadRules / nativeStats / nativeRuleInfo / nativeMatch /
-// nativeLogs（事件环形日志增量拉取）/ nativeLastError（最近一次启动失败原因）。
+// nativeLogs（事件环形日志增量拉取）/ nativeLastError（最近一次启动失败原因）/
+// nativeSetPause（原子临时暂停/恢复，不断 TUN）/ nativeProbeDns（上游 DNS 测速）。
 // 另有 C ABI 3 个：DragnetLoadRules / DragnetMatchDetail / DragnetFreeString。
 package main
 
@@ -176,9 +177,9 @@ func Java_com_dragnet_app_DragnetNative_nativeStats(env *C.JNIEnv, thiz C.jobjec
 	s := h.Snapshot()
 	// JSON 数字字段手动拼装，避免引入 encoding/json 体积
 	json := fmt.Sprintf(
-		`{"uptime_sec":%d,"dns_blocked":%d,"dns_forwarded":%d,"tcp_blocked":%d,"tcp_relayed":%d,"udp_blocked":%d,"udp_relayed":%d,"cache":%d}`,
+		`{"uptime_sec":%d,"dns_blocked":%d,"dns_forwarded":%d,"tcp_blocked":%d,"tcp_relayed":%d,"udp_blocked":%d,"udp_relayed":%d,"cache":%d,"paused_until":%d}`,
 		int(time.Since(start).Seconds()),
-		s.DNSBlocked, s.DNSForwarded, s.TCPBlocked, s.TCPRelayed, s.UDPBlocked, s.UDPRelayed, s.CacheLen)
+		s.DNSBlocked, s.DNSForwarded, s.TCPBlocked, s.TCPRelayed, s.UDPBlocked, s.UDPRelayed, s.CacheLen, s.PausedUntil)
 	cs := C.CString(json)
 	defer C.free(unsafe.Pointer(cs))
 	return C.dg_new_jstr(env, cs)
@@ -287,6 +288,64 @@ func Java_com_dragnet_app_DragnetNative_nativeLastError(env *C.JNIEnv, thiz C.jo
 	return C.dg_new_jstr(env, cs)
 }
 
+// nativeSetPause 设置临时暂停时长（秒）：durationSec<=0 立即恢复拦截返回 0；
+// >0 返回暂停截止的 Unix 秒时间戳；内核未运行返回 -1（不断 TUN、不丢现有连接）。
+//
+//export Java_com_dragnet_app_DragnetNative_nativeSetPause
+func Java_com_dragnet_app_DragnetNative_nativeSetPause(env *C.JNIEnv, thiz C.jobject, durationSec C.jlong) (rc C.jlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = r
+			rc = -99
+		}
+	}()
+	runMu.Lock()
+	h := runStats
+	runMu.Unlock()
+	if h == nil {
+		return -1
+	}
+	if durationSec <= 0 {
+		return C.jlong(h.PauseFor(0))
+	}
+	return C.jlong(h.PauseFor(time.Duration(durationSec) * time.Second))
+}
+
+// nativeProbeDns 对指定出站 DNS（UDP ip:port / https:// DoH / tls:// DoT）做
+// 延迟探测：返回耗时毫秒（>=1）；配置非法返回 -1；超时/不可达返回 -2。
+// 若 VPN 正在运行且已注册 protect，则走 protectBind 防回环拨号。
+//
+//export Java_com_dragnet_app_DragnetNative_nativeProbeDns
+func Java_com_dragnet_app_DragnetNative_nativeProbeDns(env *C.JNIEnv, thiz C.jobject, dnsUp C.jstring) (rc C.jlong) {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = r
+			rc = -99
+		}
+	}()
+	cs := C.dg_jstr(env, dnsUp)
+	defer C.dg_release_jstr(env, dnsUp, cs)
+	if cs == nil {
+		return -1
+	}
+	specStr := C.GoString(cs)
+	if _, err := tunstack.ParseDNSUpstream(specStr); err != nil {
+		return -1
+	}
+	runMu.Lock()
+	running := runStack != nil
+	runMu.Unlock()
+	var bind func(string, string, syscall.RawConn) error
+	if running {
+		bind = protectBind
+	}
+	ms, err := tunstack.ProbeDNSUpstream(specStr, 4*time.Second, bind)
+	if err != nil {
+		return -2
+	}
+	return C.jlong(ms)
+}
+
 // jsonEscape 极简 JSON 字符串转义（规则原文含引号/反斜杠/控制符时保真）。
 func jsonEscape(s string) string {
 	buf := make([]byte, 0, len(s))
@@ -389,7 +448,7 @@ func startVPN(fd int, dnsUp string, mtu int) (rc int) {
 		setStartErr(-10, "内核已在运行")
 		return -10 // 已在运行
 	}
-	up, err := netip.ParseAddrPort(dnsUp)
+	upSpec, err := tunstack.ParseDNSUpstream(dnsUp)
 	if err != nil {
 		setStartErr(-11, err.Error())
 		return -11
@@ -413,12 +472,13 @@ func startVPN(fd int, dnsUp string, mtu int) (rc int) {
 	holderMu.Unlock()
 
 	h := tunstack.New(tunstack.Config{
-		Holder:     holderLocal,
-		Cache:      ipcache.New(ipcache.DefaultCapacity, ipcache.DefaultTTL),
-		DNSUp:      up,
-		DNSTimeout: dnsTimeout,
-		Bind:       protectBind,
-		Log:        alog,
+		Holder:      holderLocal,
+		Cache:       ipcache.New(ipcache.DefaultCapacity, ipcache.DefaultTTL),
+		DNSUp:       upSpec.AddrPort,
+		DNSUpstream: upSpec.Raw,
+		DNSTimeout:  dnsTimeout,
+		Bind:        protectBind,
+		Log:         alog,
 		// 事件环形日志（方向1）：OnEvent 已含全部 block 事件，不再接
 		// OnBlocked 以免重复。process 在 Android 恒空串（无进程识别）。
 		OnEvent: func(ev tunstack.Event) {

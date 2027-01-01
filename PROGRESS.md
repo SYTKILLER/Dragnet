@@ -22,7 +22,11 @@
 
 **测试机网络规程（2026-10-25 用户指示，长期有效，已升级为绝对禁令）**：**绝对禁止在宿主机运行任何会建 TUN/改全局路由/改系统 DNS 的测试**（即使提权、即使短暂）。此类验证一律放进虚拟设备——Android 用 emulator（AVD），Windows/Linux 用 VM（本机有 QEMU、WSL2-Ubuntu，HypervisorPresent=True 支持 WHPX）；虚拟设备内的 TUN/路由/DNS 接管允许，因为不触碰宿主机网络栈。普通应用级下载（curl/sdkmanager/gradle 拉包）不算接管，可正常进行。若历史上曾在宿主机运行，须核验恢复五项（无 dragnet-tun 进程、无 Dragnet 适配器、路由表无 172.19 条目、系统 DNS 回物理网卡、外网连通）。
 
-## 当前状态（更新于 2026-11-11，开发机·M6 无人值守夜班三役：Android 冷启动定性+:vpn 重构 / 规则资产扩充 / Flutter 溢出修复+内置规则卡）
+## 当前状态（更新于 2027-01-01，Flutter P0–P3 全面优化 + 鸿蒙体验同步 + Release `app-v1.2.0` 发布）
+
+- **Flutter 全面优化与全量回归（2026-12-25 ~ 2027-01-01）**：完成 P0（9 项代码缺陷修复）→ P1（四 Tab 重构为防护/动态/规则/设置 + 底部速查浮层 + Go 内核原子临时暂停 `pausedUntil` + 快捷磁贴/通知动作/误杀急救）→ P2（分应用绕过 `addDisallowedApplication` + DoH/DoT 加密出站 DNS + 测速 + 双 ABI `.so` 11 JNI + 3 C ABI）→ P3（内置规则分组检索/用户规则双模管理+语法守卫+Clash 导出/匹配自检实验室 7/7/JSON 配置快照与脱敏诊断报告/≥840dp 宽屏侧栏 + `Ctrl/Cmd+K`）→ 实机体验补强（`HomeShell` `PageView` 左右横划切换、`POST_NOTIFICATIONS` 权限补齐与实时广告拦截次数常驻保活通知、全新盾牌自适应图标）。自动化回归 **80/80 全过**（含 48 组合多视口深浅色零溢出矩阵 + 双端到端旅程 + 左右横划），`flutter analyze` 0 告警，逐屏高保真视觉走查修复 8 项运行态/视觉瑕疵。环境备注：本机 Windows 启动会话 `HypervisorPresent=False`（WHPX/AEHD 均未激活），Android 端实机 `:vpn` 运行冒烟待有 Android 真机或恢复虚拟化后补验。
+- **鸿蒙端体验同步（2027-01-01）**：①[Index.ets](file:///d:/Projects/Dragnet/ohos/entry/src/main/ets/pages/Index.ets) `HdsTabs` 启用 `.scrollable(true)` + `.animationDuration(300)`，修复 `onSelected` 改写 `currentIndex` 触发跳页打断滑动动画的缺陷（改为仅 `onChange` 回写）；②[DashboardPage.ets](file:///d:/Projects/Dragnet/ohos/entry/src/main/ets/pages/DashboardPage.ets) 启动前按需申请通知权限 + [VpnExtAbility.ets](file:///d:/Projects/Dragnet/ohos/entry/src/main/ets/vpnability/VpnExtAbility.ets) 常驻通知实时展示累计广告流量拦截次数（含 `WantAgent` 点击回前台、内容去重与 4s 频控保护）；③同步替换分层图标（前景主体放大 20% 至 67%）与启动页图标，`hvigorw -p buildMode=release assembleHap` 编译签名全绿。
+- **Release 发布约定（2027-01-01 写入 `AGENTS.md` §五）**：本项目每次正式 Release（`app-v*`）必须同时包含 `.hap` + `.apk` + `rules`（`.yaml` / `.txt` / `.json`）三类产物。
 
 - **M6 夜班（2026-11-11，本机三提交 03f59ac/9062f3d/a648e03）**：①M5-A 冷启动 🔴 重新定性=kernel_blob 装载 flaky 失败（引擎源码解码；targetSdk 29=1/4 vs 36=1/1）→ 升 targetSdk 36+FGS 合规；架构疑点实锤（Go+Dart 同进程，今日 5/5 模拟器死亡均在本壳会话窗口，含纯卡 splash 死亡）→ 内核迁 `:vpn` 独立进程（Messenger IPC，Dart 契约零改动，进程分离已实证）；②规则资产：starter 45→72（三订阅在场性佐证）+protected-allow 6→17（NCSI/时间同步/OS 推送/jsdelivr/银联/geetest 保险豁免）+verify 样本 7/7；③Flutter：仪表盘 6 格溢出修复（aspect 2.6→2.1，回归测试钉死）+内置规则可视启停卡（对齐 M5-H+，`! `前缀写回种子本身，单测实捕 toggle 误剥注释缺陷）+规则页数值断言视觉测试；门禁全绿（go 三件套+verify 7/7+analyze 0+test 34/34+build）。**遗留**：:vpn 端到端与走查②-⑥受 WHPX 不稳（今日 5 死）限制→移交测试机/真机清单见更新日志 2026-11-11。
 
@@ -154,6 +158,12 @@ go build -tags with_gvisor -o build/dragnet-tun.exe ./cmd/dragnet-tun
 其他设备首次接力：装 Go（≥1.27）→ clone 本仓库 → `bash scripts/fetch-rules.sh`（拉规则集，可配代理）→ 读本文件按看板认领。移动端另需 Android 工具链与 DevEco Studio（华为官网；非大陆 IP 签名会被屏蔽）。
 
 ## 更新日志
+
+- 2027-01-01（Flutter P0–P3 全面优化 + 鸿蒙端交互/通知/图标同步 + Release `app-v1.2.0` 发布）：
+  - **Flutter/Go/Android（P0–P3）**：①P0 修复 9 项缺陷（主题驱动 MaterialApp 与持久化、用户规则按行下标精准删除、EdgeFadeScrim 透明度与状态栏修正、DragnetVpnService `onRevoke`/`onDestroy` 清理、版本号对齐 `1.2.0+3`、统计页溢出与 8 格平衡、内置规则直订、GlassMenu `materialize`、生命周期暂停轮询与 Material 64×64 正圆钮）；②P1 重构四 Tab 为 **防护 / 动态（实时流水⇄拦截洞察）/ 规则 / 设置** + 底栏全局「速查」浮层 + Go 内核原子临时暂停 `pausedUntil`（不断开现有连接）+ Android 快捷磁贴/通知动作/误杀 60s 急救；③P2 落地分应用绕过（`addDisallowedApplication` + 推荐豁免网银/代理）与 DoH（RFC 8484）/ DoT（RFC 7858）加密出站 DNS + 测速 `nativeProbeDns`，重编双 ABI `libdragnet.so`（11 JNI + 3 C ABI 核对）；④P3 落地内置规则分组检索、用户规则双模管理（列表启停 + 原文实时语法守卫 + Clash 导出）、匹配自检实验室（多行 URL 批量检测 + 7/7 回归体检）、JSON 配置快照导出导入与 IPv4 脱敏诊断报告、≥840dp 宽屏侧栏 + `Ctrl/Cmd+K`；⑤补充 `HomeShell` `PageView` 左右横划切换、`POST_NOTIFICATIONS` 权限与实时广告拦截次数常驻保活通知、全新盾牌自适应图标。
+  - **全量回归与视觉走查**：新增 `test/full_ui_regression_test.dart`（8 页面 × 3 视口 × 深浅色 48 组合零溢出 + 双端到端旅程 + 左右横划），实捕并修复 8 项真实缺陷（二级页缺 `Scaffold` 推入崩溃、`ScrollActivityMonitor` 帧内重建、`readUserRuleLines` 空路径防护、按钮偏顶、洞察页 GridView 96dp 空洞、流水筛选条间距、设置页字体继承与胶囊对比度、速查中英混排）。门禁：Go `build`/`build -tags with_gvisor`/`vet`/`test` + `dragnetctl -verify`（7/7）全绿；Flutter `analyze` 0 告警 + `test` **80/80 全过**；Android `flutter build apk --release` 成功。**环境项**：本机当前启动会话 `HypervisorPresent=False`，Android AVD 未能启动，无 Android 真机→先发布 Release，Android 实机 `:vpn` 冒烟待后续真机/虚拟化恢复复验。
+  - **鸿蒙端同步**：`Index.ets` `HdsTabs` 启用 `.scrollable(true)` + `.animationDuration(300)` 且仅 `onChange` 回写 `currentIndex`（消除 `onSelected` 跳页打断滑动动画）；`DashboardPage.ets` + `VpnExtAbility.ets` 补齐通知权限申请与实时广告拦截次数常驻通知（含 `WantAgent` 点击回前台 + 4s 频控去重）；同步替换分层图标（前景 67%）与启动页图标；`hvigorw -p buildMode=release assembleHap` 编译签名通过。
+  - **Release 约定固化**：`AGENTS.md` 新增第五节「Release 发布约定」——每次正式 Release 须同时包含 `.hap` + `.apk` + `rules`（`.yaml`/`.txt`/`.json`）。本版 `app-v1.2.0` 随同发布 `dragnet-harmonyos-v2.0.0.hap`、`dragnet-android-v1.2.0.apk` 及 `cmd/ruleexport` 生成的 203,501 阻断域规则产物。
 
 - 2026-11-11（开发机，夜班收尾记录）：机会性模拟器突袭再试 2 次（boot#5 走查窗口、boot#6 :vpn IPC 匹配自检取证），均在 App 启动 13~60s 窗口内整机死亡（第 6 次连 screencap 都未及执行），**今日累计 6 启动 6 死，:vpn 重构与 targetSdk 36 均未能阻止**——WHPX 与本壳共存性问题升级为"本机模拟器对本壳运行级验证不可用"的最终定性（对照：探针 3/3 稳、PoC 内核 15min 长稳过），运行验证全量移交测试机/真机（清单见 M6-A 条目）。宿主机侧全部可确定性交付已完成：六提交 213469e/03f59ac/9062f3d/a648e03/2abb540/071812e（go 三件套+verify 7/7+analyze 0+test 38/38+build 全绿）。夜班后剩余事项=移交测试清单执行 + 鸿蒙端 M6-D（下次会话按知识库规程开工）。
 

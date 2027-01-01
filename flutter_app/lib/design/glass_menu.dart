@@ -156,37 +156,27 @@ class _GlassMenuPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    // 卷开（指南 §9.1）：外层从触发件大小撑到成品，内层反向抵消——内容
-    // 全程自然尺寸待在原地，未卷到的部分由玻璃自身形状裁掉。
-    final panel = GlassBackendOverride(
-      backend: backend,
-      child: GlassSurface(
-        height: null,
-        width: null,
-        materialize: _materialize.value,
-        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (var i = 0; i < options.length; i++) ...[
-              _GlassMenuEntryReveal(
-                progress: animation,
-                startShare: options.length <= 1 ? 0 : (i / (options.length * 2)),
-                child: _GlassMenuRow(option: options[i], colorScheme: cs),
+    // 菜单内容作为 AnimatedBuilder 的稳定 child，避免每帧重建条目子树。
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var i = 0; i < options.length; i++) ...[
+          _GlassMenuEntryReveal(
+            progress: animation,
+            startShare: options.length <= 1 ? 0 : (i / (options.length * 2)),
+            child: _GlassMenuRow(option: options[i], colorScheme: cs),
+          ),
+          if (i < options.length - 1)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Container(
+                height: 1,
+                color: cs.outlineVariant.withValues(alpha: 0.35),
               ),
-              if (i < options.length - 1)
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  child: Container(
-                    height: 1,
-                    color: cs.outlineVariant.withValues(alpha: 0.35),
-                  ),
-                ),
-            ],
-          ],
-        ),
-      ),
+            ),
+        ],
+      ],
     );
 
     // 起手缩放 = anchor.size / panel.size（量不出时 fallback (0.90, 0.32)）
@@ -194,23 +184,36 @@ class _GlassMenuPanel extends StatelessWidget {
       parent: animation,
       curve: const Interval(0, 1, curve: Curves.easeOutCubic),
     );
+    final materializeAnim = _materialize;
     return AnimatedBuilder(
-      animation: entry,
+      animation: animation,
       builder: (context, child) {
         final t = entry.value.clamp(0.0, 1.0);
+        final m = materializeAnim.value.clamp(0.0, 1.0);
         final sx = (0.90 + (1 - 0.90) * t);
         final sy = (0.32 + (1 - 0.32) * t);
+        // 卷开（指南 §9.1）：外层从触发件大小撑到成品，内层反向抵消——
+        // materialize 随动画帧实时推进（原实现在 builder 外静态读一次会冻结）。
         return Transform(
           alignment: origin,
           transform: _scale(sx, sy),
           child: Transform(
             alignment: origin,
             transform: _scale(1 / sx, 1 / sy),
-            child: child,
+            child: GlassBackendOverride(
+              backend: backend,
+              child: GlassSurface(
+                height: null,
+                width: null,
+                materialize: m,
+                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
+                child: child!,
+              ),
+            ),
           ),
         );
       },
-      child: panel,
+      child: content,
     );
   }
 

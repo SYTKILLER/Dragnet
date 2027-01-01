@@ -23,7 +23,7 @@ class LogsPage extends StatefulWidget {
   State<LogsPage> createState() => _LogsPageState();
 }
 
-class _LogsPageState extends State<LogsPage> {
+class _LogsPageState extends State<LogsPage> with WidgetsBindingObserver {
   static const _localCap = 2000; // 本地保留上限，超出丢最旧
 
   final List<LogEvent> _events = []; // 升序追加
@@ -31,25 +31,43 @@ class _LogsPageState extends State<LogsPage> {
   int _cursor = 0;
   bool _pulling = false;
   bool _showFab = false;
+  bool _inForeground = true;
   String _filter = 'all'; // all | block | allow | forward
   Timer? _timer;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(Future.microtask(_poll)); // 进入即全量拉一次
     _timer = Timer.periodic(const Duration(milliseconds: 1500), (_) {
-      unawaited(_poll());
+      if (_inForeground) unawaited(_poll());
     });
     _scroll.addListener(_onScroll);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     _scroll.removeListener(_onScroll);
     _scroll.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _inForeground = true;
+        unawaited(_poll());
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _inForeground = false;
+      case AppLifecycleState.inactive:
+        break;
+    }
   }
 
   void _onScroll() {
@@ -152,8 +170,9 @@ class _LogsPageState extends State<LogsPage> {
     final statusBar = MediaQuery.of(context).padding.top;
     final viewBottom = MediaQuery.of(context).padding.bottom;
     final filtered = _filtered;
-    return GlassHeaderOverlay(
-      title: '转发日志',
+    return Scaffold(
+      body: GlassHeaderOverlay(
+        title: '转发日志',
       leading: HeaderIconButton(
         icon: Icons.arrow_back,
         tooltip: '返回',
@@ -199,6 +218,7 @@ class _LogsPageState extends State<LogsPage> {
           ),
         ),
       ],
+      ),
     );
   }
 }

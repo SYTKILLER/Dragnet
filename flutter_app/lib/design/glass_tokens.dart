@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 abstract final class GlassTokens {
   // ── 尺寸 ────────────────────────────────────────────────────────────────
   static const double pillHeight = 44; // 玻璃胶囊/圆钮标准高度
+  static const double cardRadius = 18; // 一级内容卡圆角（同心几何：胶囊全圆角 > 卡片 18 > 内嵌 12）
+  static const double innerRadius = 12; // 卡内子项/输入框圆角
   static const double iconSize = 22; // 标准图标
   static const double strokeWidth = 0.6; // 传统档描边宽
   static const double headerRowHeight = 56; // header 行高（不含状态栏）

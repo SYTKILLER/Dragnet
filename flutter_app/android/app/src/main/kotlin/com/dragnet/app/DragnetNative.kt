@@ -47,4 +47,16 @@ object DragnetNative {
 
     /** 最近一次 startVpn 失败原因（"rc=-17 <底层错误文本>"）；从未失败返回 null。 */
     external fun nativeLastError(): String?
+
+    /**
+     * 设置临时暂停时长（秒）：<=0 立即恢复拦截并返回 0；>0 返回暂停截止的
+     * Unix 秒时间戳；内核未运行返回 -1（不断 TUN，不中断现有连接）。
+     */
+    external fun nativeSetPause(durationSec: Long): Long
+
+    /**
+     * 出站 DNS 上游延迟探测（支持 UDP ip:port / https:// DoH / tls:// DoT）：
+     * 返回耗时毫秒（>=1）；配置非法返回 -1；超时/不可达返回 -2。
+     */
+    external fun nativeProbeDns(dnsUp: String): Long
 }

@@ -9,6 +9,7 @@
 
 import { vpnExtension } from '@kit.NetworkKit';
 import { Want, common } from '@kit.AbilityKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { readVpnSnapshot, formatUptime, startVpnErrorText, VpnSnapshot } from '../common/DragnetService';
@@ -71,13 +72,30 @@ export struct DashboardPage {
     // 若只依赖 then/catch 用户会以为点击无效。
     this.actionMsg = '正在启动…（首次会弹系统授权对话框）';
     hilog.info(DOMAIN, 'Dragnet', '[UI] startVpnExtensionAbility begin');
-    vpnExtension.startVpnExtensionAbility(this.vpnWant).then((): void => {
-      this.actionMsg = 'VPN 扩展启动成功（首次会弹系统授权对话框）';
-      hilog.info(DOMAIN, 'Dragnet', '[UI] startVpnExtensionAbility ok');
-    }).catch((err: BusinessError): void => {
-      this.actionMsg = `启动失败: code=${err.code} ${err.message}`;
-      hilog.error(DOMAIN, 'Dragnet', '[UI] startVpnExtensionAbility failed: %{public}s', err.message);
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.ensureNotificationPermission(ctx).finally((): void => {
+      vpnExtension.startVpnExtensionAbility(this.vpnWant).then((): void => {
+        this.actionMsg = 'VPN 扩展启动成功（首次会弹系统授权对话框）';
+        hilog.info(DOMAIN, 'Dragnet', '[UI] startVpnExtensionAbility ok');
+      }).catch((err: BusinessError): void => {
+        this.actionMsg = `启动失败: code=${err.code} ${err.message}`;
+        hilog.error(DOMAIN, 'Dragnet', '[UI] startVpnExtensionAbility failed: %{public}s', err.message);
+      });
     });
+  }
+
+  /** 启动前按需请求通知权限，确保常驻拦截计数通知可展示；拒绝时仍继续启动 VPN（fail-open）。 */
+  private async ensureNotificationPermission(ctx: common.UIAbilityContext): Promise<void> {
+    try {
+      const enabled: boolean = await notificationManager.isNotificationEnabled();
+      if (!enabled) {
+        await notificationManager.requestEnableNotification(ctx);
+      }
+    } catch (err) {
+      const e = err as BusinessError;
+      hilog.warn(DOMAIN, 'Dragnet', '[UI] notification permission skipped: code=%{public}d %{public}s',
+        e.code ?? 0, e.message ?? '');
+    }
   }
 
   private stopBlock(): void {

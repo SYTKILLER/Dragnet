@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import 'glass_surface.dart';
 import 'glass_tokens.dart';
@@ -14,16 +15,36 @@ class ScrollActivityMonitor {
 
   static const settleDelay = Duration(milliseconds: 300);
   Timer? _settle;
+  bool _desiredScrolling = false;
+  bool _postFrameScheduled = false;
 
   final ValueNotifier<bool> scrolling = ValueNotifier<bool>(false);
+
+  void _setScrolling(bool next) {
+    _desiredScrolling = next;
+    if (scrolling.value == next) return;
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.idle ||
+        phase == SchedulerPhase.postFrameCallbacks) {
+      scrolling.value = next;
+    } else if (!_postFrameScheduled) {
+      _postFrameScheduled = true;
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        _postFrameScheduled = false;
+        if (scrolling.value != _desiredScrolling) {
+          scrolling.value = _desiredScrolling;
+        }
+      });
+    }
+  }
 
   bool handle(ScrollNotification n) {
     if (n is ScrollStartNotification || n is ScrollUpdateNotification) {
       _settle?.cancel();
-      scrolling.value = true;
+      _setScrolling(true);
     } else if (n is ScrollEndNotification) {
       _settle?.cancel();
-      _settle = Timer(settleDelay, () => scrolling.value = false);
+      _settle = Timer(settleDelay, () => _setScrolling(false));
     }
     return false; // 只旁听
   }

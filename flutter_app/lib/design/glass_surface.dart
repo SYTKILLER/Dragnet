@@ -496,6 +496,7 @@ class _PlainBox extends StatelessWidget {
     return AnimatedContainer(
       duration: GlassTokens.pressDuration,
       curve: GlassTokens.pressCurve,
+      alignment: Alignment.center,
       height: height,
       width: circle ? height : width,
       decoration: BoxDecoration(
@@ -541,6 +542,7 @@ class _MaterialBox extends StatelessWidget {
     return AnimatedContainer(
       duration: GlassTokens.pressDuration,
       curve: GlassTokens.pressCurve,
+      alignment: Alignment.center,
       height: height,
       width: circle ? height : width,
       decoration: BoxDecoration(

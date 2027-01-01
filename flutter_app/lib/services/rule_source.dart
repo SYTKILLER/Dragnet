@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:http/http.dart' as http;
 
+import '../app_meta.dart';
+
 /// 订阅源管理（方向1 功能1）：在 Dart 侧复刻 internal/subscribe 的口径——
 /// 条件 GET（If-None-Match/If-Modified-Since，304 视为未更新）、60s 超时、
 /// 32MB 体积上限（流式计数）、最小有效行数 10、行数收缩 >50% 告警仍应用、
@@ -25,7 +27,7 @@ const int maxListBytes = 32 << 20; // 单订阅体积上限 32MB（T4.3）
 const int minListLines = 10; // 有效订阅最小非注释行数
 const int shrinkWarnPct = 50; // 行数收缩告警阈值（仍应用）
 const Duration fetchTimeout = Duration(seconds: 60);
-const String subscriberUA = 'Dragnet-App/1.1';
+const String subscriberUA = 'Dragnet-App/$appVersion';
 
 /// 用户规则文件名（对齐 Windows 端 zzz-user-allow.txt 的 zzz 前缀习惯；
 /// 内核按 *.txt 全量加载，前缀只是排序习惯）。
@@ -61,46 +63,252 @@ String formatUserRuleLine(String domain, {required bool allow}) =>
 
 enum UserRuleKind { block, allow, other }
 
-/// zzz-user-rules.txt 里的一行（other=无法识别的行，仅展示/删除）。
+/// zzz-user-rules.txt 里的一行（other=无法识别的行，仅展示/删除；
+/// enabled=false 表示以 `! ` 前缀停用的规则行，与鸿蒙 M5-H 口径一致）。
 class UserRuleEntry {
   const UserRuleEntry({
     required this.raw,
     required this.kind,
     required this.domain,
+    this.lineIndex = -1,
+    this.enabled = true,
   });
 
   final String raw;
   final UserRuleKind kind;
   final String domain;
+
+  /// 在原始文本行数组中的下标（含空行与注释行），删除/启停时按此下标定位。
+  final int lineIndex;
+
+  /// 是否启用（停用行写作 `! ||domain^` 或 `! @@||domain^$important`）。
+  final bool enabled;
 }
 
-/// 解析用户规则文件文本：跳过空行/!注释；识别两种规则行形态。
+/// 解析用户规则文件文本：跳过普通注释与空行；识别启用与 `! ` 停用形态，并保留原始行号。
 List<UserRuleEntry> parseUserRules(String text) {
   const allowSuffix = r'^$important';
+  final lines = text.split('\n');
   final out = <UserRuleEntry>[];
-  for (var line in text.split('\n')) {
-    line = line.trim();
-    if (line.isEmpty || line.startsWith('!')) continue;
-    if (line.startsWith('@@||') && line.endsWith(allowSuffix)) {
-      final d = line.substring(4, line.length - allowSuffix.length);
+  for (var i = 0; i < lines.length; i++) {
+    final raw = lines[i].trim();
+    if (raw.isEmpty) continue;
+    var s = raw;
+    var enabled = true;
+    if (s.startsWith('! ')) {
+      final inner = s.substring(2).trim();
+      final isRuleShape = (inner.startsWith('@@||') && inner.endsWith(allowSuffix)) ||
+          (inner.startsWith('||') && inner.endsWith('^') && inner.length > 3);
+      if (!isRuleShape) continue; // 普通注释行
+      enabled = false;
+      s = inner;
+    } else if (s.startsWith('!')) {
+      continue;
+    }
+    if (s.startsWith('@@||') && s.endsWith(allowSuffix)) {
+      final d = s.substring(4, s.length - allowSuffix.length);
       out.add(UserRuleEntry(
-          raw: line, kind: UserRuleKind.allow, domain: d));
-    } else if (line.startsWith('||') && line.endsWith('^')) {
+        raw: raw,
+        kind: UserRuleKind.allow,
+        domain: d,
+        lineIndex: i,
+        enabled: enabled,
+      ));
+    } else if (s.startsWith('||') && s.endsWith('^')) {
       out.add(UserRuleEntry(
-          raw: line,
-          kind: UserRuleKind.block,
-          domain: line.substring(2, line.length - 1)));
+        raw: raw,
+        kind: UserRuleKind.block,
+        domain: s.substring(2, s.length - 1),
+        lineIndex: i,
+        enabled: enabled,
+      ));
     } else {
-      out.add(UserRuleEntry(raw: line, kind: UserRuleKind.other, domain: ''));
+      out.add(UserRuleEntry(
+        raw: raw,
+        kind: UserRuleKind.other,
+        domain: '',
+        lineIndex: i,
+        enabled: true,
+      ));
     }
   }
   return out;
 }
 
-// ── 出站 DNS 上游（M6 对齐鸿蒙 DragnetService.readDnsUp/writeDnsUp）────────
-// 落 filesDir/config/dns-up.txt，VPN 启动时内核读取；UI 保存前校验 ip:port。
+/// 按原始行下标翻转用户规则启停（`! ` 前缀写回，与内置规则/鸿蒙 M5-H 口径一致）。
+List<String>? toggleUserRuleLine(List<String> lines, int lineIndex) {
+  if (lineIndex < 0 || lineIndex >= lines.length) return null;
+  final raw = lines[lineIndex].trim();
+  const allowSuffix = r'^$important';
+  bool isShape(String x) =>
+      (x.startsWith('@@||') && x.endsWith(allowSuffix)) ||
+      (x.startsWith('||') && x.endsWith('^') && x.length > 3);
+  String nextLine;
+  if (raw.startsWith('! ') && isShape(raw.substring(2).trim())) {
+    nextLine = raw.substring(2).trim();
+  } else if (isShape(raw)) {
+    nextLine = '! $raw';
+  } else {
+    return null;
+  }
+  final next = List<String>.of(lines);
+  next[lineIndex] = nextLine;
+  return next;
+}
+
+/// 用户规则实时语法守卫告警条目（预防行尾注释导致 urlfilter 整行静默丢弃）。
+class UserRuleValidationIssue {
+  const UserRuleValidationIssue({
+    required this.lineNumber,
+    required this.raw,
+    required this.reason,
+  });
+
+  final int lineNumber; // 1-based 行号
+  final String raw;
+  final String reason;
+}
+
+/// 校验用户规则原始文本：捕获行尾注释、非法域名、混入空格等易致引擎静默丢行的写法。
+List<UserRuleValidationIssue> validateUserRulesText(String text) {
+  const allowSuffix = r'^$important';
+  final issues = <UserRuleValidationIssue>[];
+  final lines = text.split('\n');
+  for (var i = 0; i < lines.length; i++) {
+    final s = lines[i].trim();
+    if (s.isEmpty || s.startsWith('!')) continue;
+    // 捕获行尾注释（PROGRESS M4-R4 实测：行尾接空白+注释会被 urlfilter 静默整行丢弃）
+    if (RegExp(r'\s+[!#]').hasMatch(s)) {
+      issues.add(UserRuleValidationIssue(
+        lineNumber: i + 1,
+        raw: s,
+        reason: '行尾含注释会导致整行被引擎静默丢弃，请将注释单独放一行以 ! 开头',
+      ));
+      continue;
+    }
+    if (s.contains(RegExp(r'\s'))) {
+      issues.add(UserRuleValidationIssue(
+        lineNumber: i + 1,
+        raw: s,
+        reason: '规则行内含空白字符，请使用 ||domain^ 或 @@||domain^\$important',
+      ));
+      continue;
+    }
+    if (s.startsWith('@@||') && s.endsWith(allowSuffix)) {
+      final d = s.substring(4, s.length - allowSuffix.length).toLowerCase();
+      if (!isValidDomain(d)) {
+        issues.add(UserRuleValidationIssue(
+          lineNumber: i + 1,
+          raw: s,
+          reason: '放行域名不合法：$d',
+        ));
+      }
+      continue;
+    }
+    if (s.startsWith('||') && s.endsWith('^')) {
+      final d = s.substring(2, s.length - 1).toLowerCase();
+      if (!isValidDomain(d)) {
+        issues.add(UserRuleValidationIssue(
+          lineNumber: i + 1,
+          raw: s,
+          reason: '拦截域名不合法：$d',
+        ));
+      }
+      continue;
+    }
+    // 允许高级用户写合法 AdGuard 修饰符规则，但若连基本符号都不具备则提醒
+    if (!s.startsWith('||') && !s.startsWith('@@') && !isValidDomain(s.toLowerCase())) {
+      issues.add(UserRuleValidationIssue(
+        lineNumber: i + 1,
+        raw: s,
+        reason: '无法识别为域名或 AdGuard 网络规则',
+      ));
+    }
+  }
+  return issues;
+}
+
+/// 将用户规则导出为 Clash classical 规则片段（放行 DIRECT 在前，阻断 REJECT 在后）。
+String exportUserRulesAsClash(String text) {
+  final entries = parseUserRules(text).where((e) => e.enabled).toList();
+  final buf = StringBuffer('payload:\n');
+  for (final e in entries.where((x) => x.kind == UserRuleKind.allow)) {
+    buf.writeln('  - DOMAIN-SUFFIX,${e.domain},DIRECT');
+  }
+  for (final e in entries.where((x) => x.kind == UserRuleKind.block)) {
+    buf.writeln('  - DOMAIN-SUFFIX,${e.domain},REJECT');
+  }
+  return buf.toString();
+}
+
+/// 按原始行下标删除一条用户规则（不改动其他注释/空行）；越界返回 null。
+List<String>? removeUserRuleLine(List<String> lines, int lineIndex) {
+  if (lineIndex < 0 || lineIndex >= lines.length) return null;
+  final next = List<String>.of(lines);
+  next.removeAt(lineIndex);
+  return next;
+}
+
+// ── 出站 DNS 上游（支持明文 UDP / DoH https:// / DoT tls://）────────────────
+// 落 filesDir/config/dns-up.txt，VPN 启动时内核读取；UI 保存前校验。
 
 const String defaultDnsUp = '223.5.5.5:53';
+
+enum DnsUpstreamKind { udp, doh, dot }
+
+class DnsUpstreamPreset {
+  const DnsUpstreamPreset({
+    required this.label,
+    required this.value,
+    required this.kind,
+  });
+
+  final String label;
+  final String value;
+  final DnsUpstreamKind kind;
+}
+
+/// 预置加密（DoH/DoT）与明文（UDP）出站 DNS 上游。
+const List<DnsUpstreamPreset> encryptedDnsPresets = [
+  DnsUpstreamPreset(
+    label: '阿里 DoH',
+    value: 'https://223.5.5.5/dns-query',
+    kind: DnsUpstreamKind.doh,
+  ),
+  DnsUpstreamPreset(
+    label: '腾讯 DoH',
+    value: 'https://1.12.12.12/dns-query',
+    kind: DnsUpstreamKind.doh,
+  ),
+  DnsUpstreamPreset(
+    label: 'CF DoH',
+    value: 'https://1.1.1.1/dns-query',
+    kind: DnsUpstreamKind.doh,
+  ),
+  DnsUpstreamPreset(
+    label: '阿里 DoT',
+    value: 'tls://223.5.5.5:853',
+    kind: DnsUpstreamKind.dot,
+  ),
+];
+
+const List<DnsUpstreamPreset> plainDnsPresets = [
+  DnsUpstreamPreset(
+    label: '阿里',
+    value: '223.5.5.5:53',
+    kind: DnsUpstreamKind.udp,
+  ),
+  DnsUpstreamPreset(
+    label: '腾讯',
+    value: '119.29.29.29:53',
+    kind: DnsUpstreamKind.udp,
+  ),
+  DnsUpstreamPreset(
+    label: 'Cloudflare',
+    value: '1.1.1.1:53',
+    kind: DnsUpstreamKind.udp,
+  ),
+];
 
 /// ip:port 合法性（四段 0-255 + 端口 1-65535；对齐鸿蒙 2026-11-01 校验口径）。
 bool isValidIpPort(String s) {
@@ -114,6 +322,50 @@ bool isValidIpPort(String s) {
   return port >= 1 && port <= 65535;
 }
 
+/// 识别出站 DNS 上游协议类型。
+DnsUpstreamKind dnsUpstreamKindOf(String s) {
+  final lower = s.trim().toLowerCase();
+  if (lower.startsWith('https://')) return DnsUpstreamKind.doh;
+  if (lower.startsWith('tls://')) return DnsUpstreamKind.dot;
+  return DnsUpstreamKind.udp;
+}
+
+String dnsUpstreamKindLabel(DnsUpstreamKind kind) => switch (kind) {
+      DnsUpstreamKind.doh => 'DoH 加密',
+      DnsUpstreamKind.dot => 'DoT 加密',
+      DnsUpstreamKind.udp => 'UDP 明文',
+    };
+
+/// 统一校验出站 DNS 上游：支持明文 UDP ip:port / udp://ip:port、
+/// DoH（https://host[:port]/path）与 DoT（tls://host[:port]）。
+bool isValidDnsUpstream(String raw) {
+  final s = raw.trim();
+  if (s.isEmpty) return false;
+  final lower = s.toLowerCase();
+  if (lower.startsWith('https://')) {
+    final uri = Uri.tryParse(s);
+    if (uri == null || uri.host.isEmpty) return false;
+    if (uri.hasPort && (uri.port < 1 || uri.port > 65535)) return false;
+    return true;
+  }
+  if (lower.startsWith('tls://')) {
+    var rest = s.substring(6);
+    final slash = rest.indexOf('/');
+    if (slash >= 0) rest = rest.substring(0, slash);
+    if (rest.isEmpty) return false;
+    final colon = rest.lastIndexOf(':');
+    if (colon > 0 && !rest.contains(']')) {
+      final host = rest.substring(0, colon);
+      final port = int.tryParse(rest.substring(colon + 1));
+      if (host.isEmpty || port == null || port < 1 || port > 65535) return false;
+      return true;
+    }
+    return !rest.contains(' ');
+  }
+  final udpRaw = lower.startsWith('udp://') ? s.substring(6) : s;
+  return isValidIpPort(udpRaw);
+}
+
 // ── 模型 ───────────────────────────────────────────────────────────────────
 
 /// 应用级配置（filesDir/config/app-config.json）。
@@ -122,11 +374,15 @@ class AppConfig {
     required this.autoUpdateRules,
     this.lastRulesCheck = '',
     this.lastAppUpdateCheck = '',
+    this.themeMode = 'system',
+    this.glassMode = 'liquid',
   });
 
   bool autoUpdateRules;
   String lastRulesCheck; // RFC3339 或空
   String lastAppUpdateCheck; // RFC3339 或空
+  String themeMode; // system | light | dark
+  String glassMode; // liquid | material
 
   factory AppConfig.defaults() => AppConfig(autoUpdateRules: true);
 
@@ -134,6 +390,8 @@ class AppConfig {
         'autoUpdateRules': autoUpdateRules,
         'lastRulesCheck': lastRulesCheck,
         'lastAppUpdateCheck': lastAppUpdateCheck,
+        'themeMode': themeMode,
+        'glassMode': glassMode,
       };
 
   static AppConfig? fromJsonString(String raw) {
@@ -143,6 +401,8 @@ class AppConfig {
         autoUpdateRules: m['autoUpdateRules'] as bool? ?? true,
         lastRulesCheck: (m['lastRulesCheck'] as String?) ?? '',
         lastAppUpdateCheck: (m['lastAppUpdateCheck'] as String?) ?? '',
+        themeMode: (m['themeMode'] as String?) ?? 'system',
+        glassMode: (m['glassMode'] as String?) ?? 'liquid',
       );
     } catch (_) {
       return null;
@@ -274,6 +534,46 @@ String urlHost(String url) {
 
 String _rfc3339(DateTime t) => t.toUtc().toIso8601String();
 
+/// 社区精选推荐订阅源目录（仅作“添加订阅源”快捷填入，不硬编码任何规则内容，
+/// 严守 M4-R1 规则外部可见约束）。
+class CuratedSourcePreset {
+  const CuratedSourcePreset({
+    required this.name,
+    required this.url,
+    required this.summary,
+  });
+
+  final String name;
+  final String url;
+  final String summary;
+}
+
+const List<CuratedSourcePreset> curatedSourcePresets = [
+  CuratedSourcePreset(
+    name: '罗网聚合',
+    url:
+        'https://raw.githubusercontent.com/SYTKILLER/Dragnet/rules-dist/adguard.txt',
+    summary: '周更聚合 · 已做防误杀收缩',
+  ),
+  CuratedSourcePreset(
+    name: 'OISD Big',
+    url: 'https://big.oisd.nl/',
+    summary: '极低误杀 · 国际口碑综合表',
+  ),
+  CuratedSourcePreset(
+    name: 'HaGeZi Light',
+    url:
+        'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt',
+    summary: '轻盈保守 · 适合日常零误杀',
+  ),
+  CuratedSourcePreset(
+    name: 'HaGeZi Pro',
+    url:
+        'https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt',
+    summary: '进阶深度 · 拦截更多遥测',
+  ),
+];
+
 /// 预置三源（照抄 internal/subscribe/subscribe.go DefaultConfig()，
 /// id 按 App 侧约定：anti-ad / awavenue / hagezi-multi）。用户可删可改。
 List<SourceConfig> defaultSources() => const [
@@ -389,6 +689,8 @@ class SubscriptionService extends ChangeNotifier {
     bool? autoUpdateRules,
     DateTime? lastRulesCheck,
     DateTime? lastAppUpdateCheck,
+    String? themeMode,
+    String? glassMode,
   }) async {
     if (autoUpdateRules != null) appConfig.autoUpdateRules = autoUpdateRules;
     if (lastRulesCheck != null) {
@@ -397,6 +699,8 @@ class SubscriptionService extends ChangeNotifier {
     if (lastAppUpdateCheck != null) {
       appConfig.lastAppUpdateCheck = _rfc3339(lastAppUpdateCheck);
     }
+    if (themeMode != null) appConfig.themeMode = themeMode;
+    if (glassMode != null) appConfig.glassMode = glassMode;
     if (_canWrite) {
       try {
         final dir = Directory(configDir);
@@ -433,6 +737,17 @@ class SubscriptionService extends ChangeNotifier {
     }
     notifyListeners();
     return src;
+  }
+
+  /// 批量替换订阅源列表（供配置快照导入恢复使用）。
+  Future<void> replaceSources(List<SourceConfig> next) async {
+    sources = List<SourceConfig>.of(next);
+    try {
+      await _writeSourcesConfig();
+    } catch (e) {
+      debugPrint('订阅配置写盘失败: $e');
+    }
+    notifyListeners();
   }
 
   /// 启用/停用（停用只跳过更新，保留配置与已下载文件）。
@@ -635,6 +950,7 @@ class SubscriptionService extends ChangeNotifier {
   // ── 用户规则（zzz-user-rules.txt）─────────────────────────────────────────
 
   Future<List<String>> readUserRuleLines() async {
+    if (!_canWrite) return [];
     try {
       final f = File(_userRulesPath);
       if (!await f.exists()) return [];

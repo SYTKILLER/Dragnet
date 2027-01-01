@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../design/glass_surface.dart';
+import '../design/glass_tokens.dart';
 
 /// plain 档大卡片（页面内容卡统一走便宜档：滚动容器内禁 lens）。
 class ContentCard extends StatelessWidget {
@@ -8,18 +9,24 @@ class ContentCard extends StatelessWidget {
     super.key,
     required this.child,
     this.padding = const EdgeInsets.all(16),
+    this.radius = GlassTokens.cardRadius,
     this.onTap,
+    this.onLongPress,
   });
 
   final Widget child;
   final EdgeInsetsGeometry padding;
+  final double radius;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
     return GlassSurface(
       height: null,
+      borderRadius: BorderRadius.circular(radius),
       onTap: onTap,
+      onLongPress: onLongPress,
       padding: padding,
       child: child,
     );
